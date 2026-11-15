@@ -4,6 +4,7 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 fn ahe(args: &[&str], stdin_payload: &str) -> (i32, String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ahe"))
@@ -114,4 +115,101 @@ fn once_fence_fires_only_on_the_first_event_of_a_session() {
         "once step re-fired: {second}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_timeout_budget_is_an_invocation_error() {
+    // `--timeout-ms` is an explicit safety bound: zero or non-numeric input
+    // must not silently disable it or degrade into an unbounded invocation.
+    for raw in ["0", "soon", "-5"] {
+        let (code, _stdout, stderr) = ahe(
+            &[
+                "run",
+                "--program",
+                "unused.json",
+                "--harness",
+                "devin",
+                "--event",
+                "stop",
+                "--state-dir",
+                "unused-state",
+                "--timeout-ms",
+                raw,
+            ],
+            "",
+        );
+        assert_eq!(code, 2, "raw={raw} stderr: {stderr}");
+        assert!(
+            stderr.contains("invalid --timeout-ms"),
+            "raw={raw} stderr: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_budget_bounds_the_stdout_drain_of_an_exited_child() {
+    // A shell that exits while a background descendant keeps the inherited
+    // stdout pipe open must not outlive --timeout-ms. The CLI fail-opens `{}`
+    // when the budget expires, not when the descendant finally closes EOF.
+    let dir = std::env::temp_dir().join(format!("ahe-it-drain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("program.json");
+    std::fs::write(
+        &program,
+        r#"{"name":"t","handlers":[{"on":"stop","steps":[{"op":"run","argv":["/bin/sh","-c","sleep 2 & exit 0"],"timeout_ms":60000}]}]}"#,
+    )
+    .unwrap();
+    let state_dir = dir.join("state");
+    let started = Instant::now();
+    let (code, stdout, stderr) = ahe(
+        &[
+            "run",
+            "--program",
+            program.to_str().unwrap(),
+            "--harness",
+            "devin",
+            "--event",
+            "stop",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--timeout-ms",
+            "100",
+        ],
+        r#"{"session_id":"drain"}"#,
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout.trim(), "{}", "timeout must fail open");
+    assert!(
+        elapsed < std::time::Duration::from_millis(1_500),
+        "stdout drain outlived the budget: {elapsed:?}"
+    );
+    assert!(
+        stderr.contains("draining stdout"),
+        "missing drain diagnostic: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verdict_stdout_is_rejected_because_stdout_is_the_contract() {
+    let (code, _stdout, stderr) = ahe(
+        &[
+            "run",
+            "--program",
+            "unused.json",
+            "--harness",
+            "devin",
+            "--event",
+            "stop",
+            "--state-dir",
+            "unused-state",
+            "--verdict",
+            "-",
+        ],
+        "",
+    );
+    assert_eq!(code, 2, "stderr: {stderr}");
+    assert!(stderr.contains("invalid --verdict"), "stderr: {stderr}");
 }

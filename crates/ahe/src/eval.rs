@@ -8,10 +8,12 @@
 
 use crate::model::{Expr, Program, Step};
 use crate::HookEvent;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// Per-session mutable state — the `Σ` of the spec. Serializes directly;
@@ -28,7 +30,8 @@ pub struct State {
 }
 
 /// Join order is significant: `Block` outranks `Approve`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Decision {
     #[default]
     None,
@@ -57,6 +60,11 @@ pub struct Response {
     /// Raw stdout JSON of a `run` child — transient carrier for `capture`
     /// mode; not part of the monoid (merge ignores it).
     pub captured: Option<Value>,
+    /// The invocation's wall-clock budget expired before the fold completed.
+    /// A timed-out response is not authoritative: the CLI emits fail-open
+    /// `{}`, commits no state and performs no returned effects. Merge keeps
+    /// the flag once any branch has set it.
+    pub timed_out: bool,
 }
 
 impl Response {
@@ -71,7 +79,20 @@ impl Response {
         self.journal.extend(o.journal);
         self.violations.extend(o.violations);
         self.system.extend(o.system);
+        self.timed_out |= o.timed_out;
         self
+    }
+}
+
+impl Decision {
+    /// The host-neutral spelling used by the verdict document. The DSL's
+    /// explicit allow is `approve` (matching the wire field), not `allow`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Decision::None => "none",
+            Decision::Approve => "approve",
+            Decision::Block => "block",
+        }
     }
 }
 
@@ -454,9 +475,17 @@ fn from_contract(v: &Value, violations: &mut Vec<String>) -> Response {
 
 /// Bounded `run` child: stdin gets the event payload, stdout parses through
 /// `from_contract` and merges. Timeout/crash contributes ∅ + a violation.
+///
+/// `deadline` is the invocation budget: the child's declared bound is capped
+/// by the remaining budget, so a global timeout also kills a child that was
+/// declared to run longer. A child killed for the invocation budget is
+/// reported as such rather than as its own `timeout_ms`. The same effective
+/// bound covers the stdout drain: an exited child whose descendant keeps the
+/// inherited pipe open cannot extend the invocation past its budget.
 fn run_child(
     argv: &[String],
     timeout_ms: u64,
+    deadline: Option<Instant>,
     payload: &Value,
     capture: bool,
     v: &mut Vec<String>,
@@ -465,7 +494,28 @@ fn run_child(
         v.push("run: empty argv".into());
         return Response::default();
     };
-    let deadline = Duration::from_millis(timeout_ms);
+    let bound_ms = match deadline {
+        Some(deadline) if Instant::now() >= deadline => {
+            v.push(format!(
+                "run {head}: invocation deadline exhausted before spawn"
+            ));
+            return Response {
+                timed_out: true,
+                ..Default::default()
+            };
+        }
+        Some(deadline) => {
+            let remaining = deadline
+                .duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(timeout_ms))
+                .max(1) as u64;
+            timeout_ms.min(remaining)
+        }
+        None => timeout_ms,
+    };
+    let capped = bound_ms < timeout_ms;
+    let deadline_budget = Duration::from_millis(bound_ms);
     let mut child = match Command::new(head)
         .args(args)
         .stdin(Stdio::piped())
@@ -490,20 +540,42 @@ fn run_child(
         });
     }
     let mut out = child.stdout.take().expect("piped stdout");
+    // The reader reports EOF over a channel so the *drain* is budgeted too:
+    // a shell can exit while a descendant keeps the inherited stdout pipe
+    // open, and joining the reader directly would let that descendant hold
+    // the invocation past its deadline.
+    let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut b = Vec::new();
         let _ = out.read_to_end(&mut b);
-        b
+        let _ = tx.send(b);
     });
     let t0 = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if t0.elapsed() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) if t0.elapsed() < deadline_budget => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
             Ok(None) => {
                 let _ = child.kill();
-                v.push(format!("run {head}: timed out after {timeout_ms}ms"));
-                return Response::default();
+                // Reap the child so a timeout does not leave a zombie when
+                // the engine is embedded rather than exiting immediately.
+                let _ = child.wait();
+                if capped {
+                    v.push(format!(
+                        "run {head}: invocation deadline reached after {bound_ms}ms"
+                    ));
+                } else {
+                    v.push(format!("run {head}: timed out after {bound_ms}ms"));
+                }
+                // A capped kill consumed the invocation budget, not just the
+                // child's own declared bound: propagate the flag even if the
+                // caller's clock has not crossed the exact deadline yet.
+                return Response {
+                    timed_out: capped,
+                    ..Default::default()
+                };
             }
             Err(e) => {
                 v.push(format!("run {head}: wait failed: {e}"));
@@ -511,7 +583,43 @@ fn run_child(
             }
         }
     }
-    let bytes = reader.join().unwrap_or_default();
+    // EOF is part of the child exchange: it must arrive inside the same
+    // bound as the child itself. `try_recv` first so a result already
+    // queued at the deadline is not lost to a zero-length timeout.
+    let drain_budget = deadline_budget.saturating_sub(t0.elapsed());
+    let recv = match rx.try_recv() {
+        Ok(bytes) => Ok(bytes),
+        Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+        Err(TryRecvError::Empty) => rx.recv_timeout(drain_budget),
+    };
+    let bytes = match recv {
+        Ok(bytes) => {
+            let _ = reader.join();
+            bytes
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            let _ = reader.join();
+            Vec::new()
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            // A descendant still owns the write end. Abandon the drain
+            // instead of blocking on it; the partial output is not a
+            // trustworthy contract, so the child contributes ∅.
+            if capped {
+                v.push(format!(
+                    "run {head}: invocation deadline reached while draining stdout after {bound_ms}ms"
+                ));
+            } else {
+                v.push(format!(
+                    "run {head}: stdout still open after {bound_ms}ms; output discarded"
+                ));
+            }
+            return Response {
+                timed_out: capped,
+                ..Default::default()
+            };
+        }
+    };
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(j) => {
             let mut r = from_contract(&j, v);
@@ -554,8 +662,32 @@ fn eval_text(t: &crate::model::Text, p: &Value, s: &State, v: &mut Vec<String>) 
     }
 }
 
-fn exec_steps(steps: &[Step], p: &Value, s: &mut State, rsp: &mut Response) {
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Record one stable timeout violation per response. The exact budget is
+/// carried by the invocation/verdict, not repeated per aborted step.
+fn mark_timed_out(rsp: &mut Response) {
+    if !rsp.timed_out {
+        rsp.timed_out = true;
+        rsp.violations
+            .push("invocation deadline exceeded before the event fold completed".into());
+    }
+}
+
+fn exec_steps(
+    steps: &[Step],
+    p: &Value,
+    s: &mut State,
+    rsp: &mut Response,
+    deadline: Option<Instant>,
+) {
     for step in steps {
+        if expired(deadline) {
+            mark_timed_out(rsp);
+            return;
+        }
         match step {
             Step::Inject { text } => {
                 let t = eval_text(text, p, s, &mut rsp.violations);
@@ -593,10 +725,17 @@ fn exec_steps(steps: &[Step], p: &Value, s: &mut State, rsp: &mut Response) {
                 let child = run_child(
                     &argv,
                     timeout_ms.unwrap_or(15_000),
+                    deadline,
                     p,
                     capture.is_some(),
                     &mut rsp.violations,
                 );
+                // A capped child reports the invocation timeout itself; in
+                // capture mode its response is not merged, so propagate the
+                // flag before the capture/contract split.
+                if child.timed_out {
+                    mark_timed_out(rsp);
+                }
                 match capture {
                     // Data-returning child: raw stdout JSON into state.
                     Some(key) => {
@@ -605,6 +744,13 @@ fn exec_steps(steps: &[Step], p: &Value, s: &mut State, rsp: &mut Response) {
                     }
                     // Contract-returning child: merge its response.
                     None => *rsp = std::mem::take(rsp).merge(child),
+                }
+                // The child may have consumed the remaining budget while its
+                // own declared bound was still open: stop the fold before the
+                // next step commits anything.
+                if rsp.timed_out || expired(deadline) {
+                    mark_timed_out(rsp);
+                    return;
                 }
             }
             Step::Journal { sink, fields } => {
@@ -654,12 +800,12 @@ fn exec_steps(steps: &[Step], p: &Value, s: &mut State, rsp: &mut Response) {
             }
             Step::When { cond, then } => {
                 if truthy(&eval(cond, p, s, &mut rsp.violations)) {
-                    exec_steps(then, p, s, rsp);
+                    exec_steps(then, p, s, rsp, deadline);
                 }
             }
             Step::Once { key, then } => {
                 if s.fired.insert(key.clone()) {
-                    exec_steps(then, p, s, rsp);
+                    exec_steps(then, p, s, rsp, deadline);
                 }
             }
         }
@@ -682,14 +828,42 @@ fn matcher_matches(m: &str, p: &Value, v: &mut Vec<String>) -> bool {
 /// `⟦program⟧_e` — ordered fold of matching handlers; Theorem 3
 /// (determinism) holds for fixed payload and child outputs.
 pub fn run_program(prog: &Program, ev: HookEvent, p: &Value, s: &mut State) -> Response {
+    run_program_with_deadline(prog, ev, p, s, None)
+}
+
+/// [`run_program`] with an invocation wall-clock budget.
+///
+/// The deadline bounds every `run` child by the remaining budget (a child
+/// declared to run longer is killed at the deadline) and is checked between
+/// steps and handlers. On expiry the fold stops at the current step, marks
+/// [`Response::timed_out`], records a stable timeout violation, and returns
+/// the partial response — callers must treat it as fail-open and commit
+/// nothing.
+pub fn run_program_with_deadline(
+    prog: &Program,
+    ev: HookEvent,
+    p: &Value,
+    s: &mut State,
+    deadline: Option<Instant>,
+) -> Response {
     let mut rsp = Response::default();
     for h in prog.handlers.iter().filter(|h| h.on == ev) {
+        if expired(deadline) {
+            mark_timed_out(&mut rsp);
+            break;
+        }
         if let Some(m) = &h.matcher {
             if !matcher_matches(m, p, &mut rsp.violations) {
                 continue;
             }
         }
-        exec_steps(&h.steps, p, s, &mut rsp);
+        exec_steps(&h.steps, p, s, &mut rsp, deadline);
+        if rsp.timed_out {
+            break;
+        }
+    }
+    if expired(deadline) {
+        mark_timed_out(&mut rsp);
     }
     rsp
 }
@@ -762,6 +936,13 @@ mod tests {
         assert_eq!(a().merge(Response::default()), a());
         // Lemma 2: block absorbing.
         assert_eq!(a().merge(c()).decision, Decision::Block);
+        // The invocation timeout flag is a boolean OR in the merge monoid.
+        let timed = Response {
+            timed_out: true,
+            ..Default::default()
+        };
+        assert!(a().merge(timed.clone()).timed_out);
+        assert_eq!(timed.clone().merge(Response::default()), timed);
     }
 
     #[test]
@@ -870,5 +1051,142 @@ mod tests {
         let r = run_program(&p, HookEvent::Stop, &json!({}), &mut s);
         assert_eq!(r.decision, Decision::None); // dead child → ∅
         assert!(!r.violations.is_empty());
+    }
+
+    /// A child that outlives every test's budget. The platform branches are
+    /// the same ones the other `run` tests carry.
+    fn slow_argv() -> Vec<crate::model::ArgvItem> {
+        #[cfg(unix)]
+        {
+            vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()]
+        }
+        #[cfg(windows)]
+        {
+            vec!["cmd".into(), "/C".into(), "ping -n 6 127.0.0.1 >NUL".into()]
+        }
+    }
+
+    #[test]
+    fn invocation_deadline_caps_a_long_child_and_aborts_the_fold() {
+        let p = prog(vec![
+            Step::Run {
+                argv: slow_argv(),
+                timeout_ms: Some(60_000),
+                capture: None,
+            },
+            // A partial fold must not reach this state mutation.
+            Step::CheckpointSet {
+                key: "after".into(),
+                value: Expr::Lit { v: json!(1) },
+            },
+        ]);
+        let mut s = State::default();
+        let started = Instant::now();
+        let r = run_program_with_deadline(
+            &p,
+            HookEvent::Stop,
+            &json!({}),
+            &mut s,
+            Some(Instant::now() + Duration::from_millis(250)),
+        );
+        assert!(r.timed_out, "violations: {:?}", r.violations);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "deadline did not bound the child: {:?}",
+            started.elapsed()
+        );
+        assert!(s.checkpoints.get("after").is_none());
+        assert!(
+            r.violations
+                .iter()
+                .any(|v| v.contains("invocation deadline")),
+            "violations: {:?}",
+            r.violations
+        );
+    }
+
+    /// A child that exits immediately while a descendant keeps the inherited
+    /// stdout pipe open — the shell `... &` shape a real hook can hit.
+    fn background_pipe_argv() -> Vec<crate::model::ArgvItem> {
+        #[cfg(unix)]
+        {
+            vec!["/bin/sh".into(), "-c".into(), "sleep 2 & exit 0".into()]
+        }
+        #[cfg(windows)]
+        {
+            vec![
+                "cmd".into(),
+                "/C".into(),
+                "start /b ping -n 3 127.0.0.1 >NUL & exit 0".into(),
+            ]
+        }
+    }
+
+    #[test]
+    fn the_invocation_budget_bounds_the_stdout_drain_after_a_child_exits() {
+        let p = prog(vec![Step::Run {
+            argv: background_pipe_argv(),
+            timeout_ms: Some(60_000),
+            capture: None,
+        }]);
+        let mut s = State::default();
+        let started = Instant::now();
+        let r = run_program_with_deadline(
+            &p,
+            HookEvent::Stop,
+            &json!({}),
+            &mut s,
+            Some(Instant::now() + Duration::from_millis(200)),
+        );
+        assert!(r.timed_out, "violations: {:?}", r.violations);
+        assert!(
+            started.elapsed() < Duration::from_millis(1_500),
+            "the stdout drain outlived the budget: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            r.violations.iter().any(|v| v.contains("draining stdout")),
+            "violations: {:?}",
+            r.violations
+        );
+    }
+
+    #[test]
+    fn a_child_timeout_inside_the_budget_is_not_an_invocation_timeout() {
+        let p = prog(vec![Step::Run {
+            argv: slow_argv(),
+            timeout_ms: Some(150),
+            capture: None,
+        }]);
+        let mut s = State::default();
+        let r = run_program_with_deadline(
+            &p,
+            HookEvent::Stop,
+            &json!({}),
+            &mut s,
+            Some(Instant::now() + Duration::from_secs(10)),
+        );
+        assert!(!r.timed_out);
+        assert!(
+            r.violations.iter().any(|v| v.contains("timed out after")),
+            "violations: {:?}",
+            r.violations
+        );
+    }
+
+    #[test]
+    fn an_expired_deadline_stops_before_the_first_step() {
+        let p = prog(vec![Step::CounterAdd {
+            name: Expr::Lit { v: json!("n") },
+            delta: Expr::Lit { v: json!(1) },
+        }]);
+        let mut s = State::default();
+        let deadline = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        let r = run_program_with_deadline(&p, HookEvent::Stop, &json!({}), &mut s, Some(deadline));
+        assert!(r.timed_out);
+        assert!(s.counters.is_empty());
+        assert_eq!(r.violations.len(), 1); // one stable diagnostic, not one per step
     }
 }

@@ -22,7 +22,9 @@ its harness supports.
 Consume AHE through the Rust SDK or the per-event `ahe run` CLI; both share
 the runtime pipeline. The CLI persists session state but is not a resident
 NDJSON service. See [integration modes](docs/integration-modes.md) for the
-installation boundary and the CLI's diagnostic and fail-open behavior.
+installation boundary, the CLI's diagnostic and fail-open behavior, and the
+structured `--verdict` document A4AA reads instead of guessing from exit
+codes.
 
 ## Crate layout
 
@@ -31,7 +33,8 @@ One `ahe` crate contains the shared library modules and the CLI:
 - `model` — the DSL AST (JSON program → handlers → steps/conditions)
 - `check` — static semantics: expression typing + event×action legality
 - `eval` — dynamic semantics: total expression eval, ordered step fold, the
-  `Response` merge monoid, bounded `run` children, per-session state
+  `Response` merge monoid, bounded `run` children, per-session state, and
+  optional invocation deadlines (`run_program_with_deadline`)
 - `emit` — lowering `↓_a`: `Response` → a concrete host contract
   (generic `hookSpecificOutput` family, cursor's flat `continue` shape,
   antigravity's per-event contract family: PreToolUse →
@@ -52,8 +55,12 @@ One `ahe` crate contains the shared library modules and the CLI:
   unrelated hooks and JSONC comments), and rolls back already-written files
   if a later artifact fails. Installation coverage is not runtime action
   support — `caps` stays authoritative for DSL actions
+- `verdict` — the versioned host-independent conclusion (`ahe.verdict.v1`):
+  delivered decision, block reasons, violations, emission/timeout state
 - `bin/ahe` — the invocation entrypoint: stdin payload → run → contract
-  JSON on stdout; state persists per session under `--state-dir`
+  JSON on stdout; state persists per session under `--state-dir`; optional
+  `--timeout-ms` bounds evaluation and `--verdict` writes the structured
+  conclusion atomically
 
 ## Install
 
@@ -65,8 +72,30 @@ cargo install ahe
 
 ```
 ahe run --program program.json --harness devin --event post_tool_use \
-    --state-dir ~/.local/state/ahe < payload.json
+    --state-dir ~/.local/state/ahe [--timeout-ms 5000] [--verdict verdict.json] \
+    < payload.json
 ```
+
+`--timeout-ms` bounds the step fold (checked between steps and handlers),
+caps every `run` child by the remaining budget, and bounds the child's stdout
+drain so an inherited pipe held by a background descendant cannot extend the
+invocation. Timeout is a fail-open safety bound.
+`--verdict` writes the structured conclusion A4AA reads:
+
+```json
+{
+  "schema": "ahe.verdict.v1",
+  "decision": "block",
+  "blocked": true,
+  "reasons": ["destructive command denied"],
+  "violations": [],
+  "emitted": true,
+  "timed_out": false
+}
+```
+
+A blocked hook is a successful evaluation (`exit 0`); the decision and its
+reason travel in the contract/verdict, not in the process status.
 
 `examples/memory-distill.json` is a complete real-world hook program
 (incremental memory distillation) expressed in the DSL.

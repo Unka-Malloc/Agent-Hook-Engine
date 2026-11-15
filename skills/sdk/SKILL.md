@@ -20,8 +20,14 @@ let program = ahe::model::Program::from_json(&doc)?;
 let errors = ahe::check::check_program(&program);
 if !errors.is_empty() { return Err(format!("{errors:?}").into()); }
 let response = ahe::eval::run_program(&program, event, &payload, &mut state);
+// A host that needs a wall-clock bound uses the deadline form instead:
+// let response = ahe::eval::run_program_with_deadline(
+//     &program, event, &payload, &mut state, Some(deadline));
+if response.timed_out { return Err("invocation deadline exceeded".into()); } // commit nothing
 if !response.violations.is_empty() { return Err(response.violations.join("; ").into()); }
 let contract = ahe::emit::emit(harness, event, &response).map_err(|errors| errors.join("; "))?;
+let verdict = ahe::verdict::Verdict::from_response(
+    harness, event, Some(path), session, &response, true, Some(contract.clone()));
 let matrix = ahe::caps::capabilities(harness);
 let installation = ahe::install::adapt(&surface, &hooks);
 ```

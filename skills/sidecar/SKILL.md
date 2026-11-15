@@ -20,15 +20,25 @@ NDJSON service.
 
 ```sh
 ahe run --program program.json --harness devin --event stop \
-    --state-dir state < event.json > contract.json
+    --state-dir state [--timeout-ms 5000] [--verdict verdict.json] \
+    < event.json > contract.json
 ```
 
 - Each invocation handles one lifecycle event, not a program-to-artifact compilation.
 - Session checkpoints, counters and once-fences persist under `--state-dir`,
   keyed by the payload's `session_id`; repeated invocations are not stateless.
 - Diagnostics go to stderr. Invalid invocation or missing required flags,
-  an unreadable or unparseable JSON program, and an unknown event exit 2.
+  an unreadable or unparseable JSON program, an unknown event, an invalid
+  `--timeout-ms`/`--verdict`, and a verdict write failure exit 2.
 - Static checker diagnostics are printed but evaluation continues.
+- `--timeout-ms N` (N > 0) bounds evaluation and every `run` child by the
+  remaining budget, including the child's stdout drain when a background
+  descendant keeps the inherited pipe open. Expiry is fail-open: `{}`, no
+  State save, no returned journal/spawn effects, verdict `timed_out: true`.
+- `--verdict PATH` atomically writes the `ahe.verdict.v1` conclusion
+  (`decision`, `blocked`, `reasons`, `violations`, `emitted`, `timed_out`,
+  optional `contract`). Read this — not the exit status — to learn whether a
+  hook blocked and why. Never pass `-`: stdout is the contract.
 - Refused emission prints `{}` and returns successful process status
   (fail-open), without saving State or executing returned journal/spawn
   effects. Run children may already have executed during evaluation;
@@ -36,10 +46,13 @@ ahe run --program program.json --harness devin --event stop \
 - Accepted emission saves State and executes returned effects. State-save
   failures and evaluation violations are diagnostics, not necessarily a
   nonzero exit. SDK hosts can explicitly reject checker and emitter errors.
-- Do not add arbitrary host elapsed-time cutoffs to viable invocations.
+- Use the explicit `--timeout-ms` bound when the host needs one; do not add
+  undocumented host-side elapsed-time cutoffs that discard the verdict.
 
 ## Rules that keep the contract
 
 - Parse stdout as the machine-readable harness contract, not diagnostics.
+- A block is a successful evaluation: the decision and reason are structured
+  in the contract/verdict, not encoded in the process status.
 - Keep the host-owned state directory stable for the intended session lifetime.
 - Use `ahe::install` for hook installation plans; `ahe run` evaluates an event.

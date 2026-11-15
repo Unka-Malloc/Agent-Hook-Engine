@@ -1,21 +1,35 @@
 //! ahe CLI — one invocation = one lifecycle event.
 //!
 //!   ahe run --program P.json --harness devin --event stop \
-//!       --state-dir DIR
+//!       --state-dir DIR [--timeout-ms N] [--verdict PATH]
 //!
 //! stdin: the host's event payload JSON. stdout: the harness's hook contract
 //! JSON. State (checkpoints/counters/once-fences) persists per session under
 //! `--state-dir` keyed by `session_id`, written atomically so a crashed
 //! invocation never half-writes a checkpoint.
+//!
+//! `--timeout-ms` bounds evaluation: every `run` child is capped by the
+//! remaining budget and the fold stops once the budget expires. A timed-out
+//! invocation is fail-open (`{}`), commits no state and performs no returned
+//! effects.
+//!
+//! `--verdict PATH` writes one host-independent JSON conclusion atomically.
+//! Callers such as A4AA read `blocked`/`decision`/`reasons`/`violations` from
+//! that document instead of inferring a block from the process status.
 
 use ahe::check::check_program;
 use ahe::emit::emit;
-use ahe::eval::{run_program, State};
+use ahe::eval::{run_program_with_deadline, State};
 use ahe::model::Program;
+use ahe::verdict::Verdict;
 use ahe::HookEvent;
 use serde_json::{Map, Value};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "usage: ahe run --program P --harness H --event E --state-dir D \
+                     [--timeout-ms N] [--verdict PATH]";
 
 fn arg(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
@@ -63,10 +77,65 @@ fn save_state(dir: &str, session: &str, s: &State) -> std::io::Result<()> {
     std::fs::rename(tmp, state_path(dir, session))
 }
 
+/// `--timeout-ms` is optional; zero and non-numbers are invocation errors
+/// (an explicit zero would silently disable a requested safety bound).
+fn parse_timeout(args: &[String]) -> Result<Option<u64>, String> {
+    match arg(args, "--timeout-ms") {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                format!("invalid --timeout-ms {raw:?}: expected a positive integer of milliseconds")
+            }),
+    }
+}
+
+/// `--verdict` is a file path; `-` is rejected because stdout is the host
+/// contract and stderr is diagnostics — merging either would be ambiguous.
+fn parse_verdict(args: &[String]) -> Result<Option<String>, String> {
+    match arg(args, "--verdict") {
+        None => Ok(None),
+        Some(path) if !path.is_empty() && path != "-" => Ok(Some(path)),
+        Some(path) => Err(format!(
+            "invalid --verdict {path:?}: expected a file path (stdout is the host contract)"
+        )),
+    }
+}
+
+/// Write the verdict atomically so a caller never observes a torn document.
+fn write_verdict(path: &str, verdict: &Verdict) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(verdict).map_err(std::io::Error::other)?;
+    let path = Path::new(path);
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn write_verdict_or_exit(path: Option<&str>, verdict: &Verdict) {
+    if let Some(path) = path {
+        if let Err(e) = write_verdict(path, verdict) {
+            eprintln!("cannot write verdict {path}: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) != Some("run") {
-        eprintln!("usage: ahe run --program P --harness H --event E --state-dir D");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     }
     let (Some(prog_path), Some(harness), Some(event_s), Some(dir)) = (
@@ -76,7 +145,22 @@ fn main() {
         arg(&args, "--state-dir"),
     ) else {
         eprintln!("missing required flags");
+        eprintln!("{USAGE}");
         std::process::exit(2);
+    };
+    let timeout_ms = match parse_timeout(&args) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let verdict_path = match parse_verdict(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
     };
     let event: HookEvent = match serde_json::from_str(&format!("\"{event_s}\"")) {
         Ok(e) => e,
@@ -135,7 +219,7 @@ fn main() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("program {prog_path} does not parse: {e}");
-            std::process::exit(2)
+            std::process::exit(2);
         }
     };
     for err in check_program(&prog) {
@@ -143,20 +227,58 @@ fn main() {
     } // hook semantics prefer degrade-over-deny at invocation time.
 
     let mut state = load_state(&dir, &session);
-    let rsp = run_program(&prog, event, &payload, &mut state);
+    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let rsp = run_program_with_deadline(&prog, event, &payload, &mut state, deadline);
+
+    // Timeout: fail-open, and commit nothing — a partial fold is not a
+    // decision. The verdict carries the budget and the timeout violation.
+    if rsp.timed_out {
+        for v in &rsp.violations {
+            eprintln!("violation: {v}");
+        }
+        eprintln!("invocation timeout: fail-open; no state or effects committed");
+        println!("{{}}");
+        let mut verdict = Verdict::from_response(
+            &harness,
+            event,
+            Some(&prog_path),
+            &session,
+            &rsp,
+            false,
+            None,
+        );
+        verdict.timeout_ms = timeout_ms;
+        write_verdict_or_exit(verdict_path.as_deref(), &verdict);
+        return;
+    }
+
     // Emit first: if the host cannot express the response, nothing commits —
     // no checkpoints consumed, no journal lines, no spawns. Refusal is
-    // reported on stderr and the host gets a fail-open `{}`.
+    // reported on stderr, a fail-open `{}` reaches the host, and the verdict
+    // keeps the structured refusal reasons.
     let contract = match emit(&harness, event, &rsp) {
         Ok(c) => c,
         Err(refused) => {
+            let mut rsp = rsp;
             for r in &refused {
                 eprintln!("emit refused: {r}");
+                rsp.violations.push(format!("emit refused: {r}"));
             }
             for v in &rsp.violations {
                 eprintln!("violation: {v}");
             }
             println!("{{}}");
+            let mut verdict = Verdict::from_response(
+                &harness,
+                event,
+                Some(&prog_path),
+                &session,
+                &rsp,
+                false,
+                None,
+            );
+            verdict.timeout_ms = timeout_ms;
+            write_verdict_or_exit(verdict_path.as_deref(), &verdict);
             return;
         }
     };
@@ -200,5 +322,16 @@ fn main() {
     for v in &rsp.violations {
         eprintln!("violation: {v}");
     }
+    let mut verdict = Verdict::from_response(
+        &harness,
+        event,
+        Some(&prog_path),
+        &session,
+        &rsp,
+        true,
+        Some(contract.clone()),
+    );
+    verdict.timeout_ms = timeout_ms;
     println!("{contract}");
+    write_verdict_or_exit(verdict_path.as_deref(), &verdict);
 }

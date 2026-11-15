@@ -237,10 +237,26 @@ run argv timeout_ms capture:
 Decision join: ∅ < approve < block — block is absorbing.
 Merge ⊕: fieldwise — decision by max, all list fields concatenated in order,
 patch shallow object merge; `captured` is transient plumbing, not in Rsp.
+`timed_out` is a boolean OR in ⊕: once any branch hits the invocation
+deadline the whole response is non-authoritative.
+
+Invocation deadline (`run_program_with_deadline`): an optional host-supplied
+wall-clock bound. Every `run` child's effective bound is
+`min(timeout_ms, remaining budget)` (a child declared to run longer is killed
+at the deadline), and the deadline is checked between steps and handlers. The
+same bound covers the child's stdout EOF: if a descendant keeps the inherited
+pipe open after the child exits, the drain is abandoned at the bound and the
+undrained output contributes ∅ plus a diagnostic, never a contract.
+Expiry stops the fold at the current step, sets `timed_out`, records a stable
+`invocation deadline exceeded` violation (plus any child-level timeout
+diagnostic) and returns the partial response. Callers treat `timed_out` as
+fail-open: no state, journal line or spawn is committed; the partial fold is
+discarded.
 
 Intents: spawns, journal lines, and state persistence are *returned* to the
 host shim and performed only after `emit` accepts the response — a refused
-emission commits nothing (no checkpoint, no journal, no spawn).
+emission or a timed-out fold commits nothing (no checkpoint, no journal, no
+spawn).
 ```
 
 ## 5. Metatheory
@@ -254,7 +270,8 @@ so a crashed invocation leaves Σ atomic.
 `decision` joins by `max` on the chain ∅ < approve < block — associative,
 identity ∅; `reasons/contexts/followups/system/spawns/journal/violations`
 concatenate — associative, identity `[]`; `patch` shallow-merges —
-associative, identity `{}`. `captured` is excluded by definition. ∎
+associative, identity `{}`; `timed_out` is boolean OR — associative,
+identity `false`. `captured` is excluded by definition. ∎
 
 **Lemma 2 (block absorbing).** `decision(r₁ ⊕ r₂) = block ⇔ decision(rᵢ) =
 block for some i`. *Proof.* Immediate from `max` on the chain. ∎
@@ -263,7 +280,9 @@ block for some i`. *Proof.* Immediate from `max` on the chain. ∎
 and observable input Ω: `⟦P⟧_e` terminates. *Proof.* Structural induction on
 the step tree. The grammar has no recursion or loop form; `when`/`once`
 strictly decrease the tree. Each step is constant-work except: `run`, bounded
-by `timeout_ms` with a kill on expiry; `counter_sum`/`counter_count`, which
+by `min(timeout_ms, remaining invocation budget)` with a kill on expiry
+(including its stdout drain);
+`counter_sum`/`counter_count`, which
 iterate `Ctr` — finite per Σ; `list_*`, which iterate finite lists; `format`/
 `obj`/`arr`, bounded by their static arity; `file_tail`, bounded by `bytes`;
 `file_size`, one `stat`; regexes — the engine's regex dialect is the

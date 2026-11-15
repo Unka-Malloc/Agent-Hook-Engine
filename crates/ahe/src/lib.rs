@@ -17,6 +17,7 @@ pub mod eval;
 pub mod freshness;
 pub mod install;
 pub mod model;
+pub mod verdict;
 
 use serde::{Deserialize, Serialize};
 

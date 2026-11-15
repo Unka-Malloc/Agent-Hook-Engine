@@ -58,7 +58,8 @@ custody; the host must authorize the program and its declared commands.
 
 ```sh
 ahe run --program program.json --harness devin --event stop \
-    --state-dir state < event.json
+    --state-dir state [--timeout-ms 5000] [--verdict verdict.json] \
+    < event.json
 ```
 
 One process handles one lifecycle event: the program JSON on disk, the
@@ -68,21 +69,85 @@ state (checkpoints, counters, once-fences) persists under `--state-dir`
 keyed by `session_id`. Diagnostics go to stderr; the document on stdout is
 the contract.
 
+`--timeout-ms N` (N > 0) is an optional evaluation wall-clock budget. It
+caps every `run` child by the remaining budget even when the step declared a
+longer `timeout_ms`, is checked between steps and handlers, and stops the
+fold once it expires. The same bound covers the child's stdout EOF, so a
+background descendant holding the inherited pipe cannot stall the
+invocation. A timed-out invocation is fail-open: stdout is `{}`,
+no `State` is saved, no returned journal/spawn effect is performed, and the
+partial fold is discarded. `run` children may already have executed during
+evaluation; timeout does not roll them back. Without the flag there is no
+invocation-wide bound — each `run` child keeps its own declared/default
+bound, which also bounds that child's stdout drain.
+
+`--verdict PATH` writes one host-independent JSON conclusion atomically
+(temp file + rename) after evaluation. It is the A4AA-facing result channel
+and is written for an accepted emission, an emitter refusal and a timeout:
+
+| field | meaning |
+| --- | --- |
+| `schema` | `ahe.verdict.v1` discriminator |
+| `harness`, `event`, `session`, `program` | the invocation identity |
+| `decision` | what reached the host: `block`, `approve` or `none` |
+| `blocked` | `decision == block` |
+| `reasons` | the program's structured reasons, in order |
+| `violations` | evaluation violations, emitter refusals, timeout diagnostics |
+| `emitted` | whether a host contract was written to stdout |
+| `timed_out` | whether the invocation budget expired |
+| `timeout_ms` | the requested budget, when one was given |
+| `contract` | the exact stdout contract, only when emitted |
+
+A refused emission or timeout delivers nothing, so its verdict reports
+`decision: none`, `blocked: false`, `emitted: false` while keeping the
+program's intended `reasons` and the refusal/timeout diagnostics in
+`violations`. Callers must read that distinction rather than treating the
+process exit status as the verdict. `--verdict -` is rejected: stdout is the
+host contract and stderr is diagnostics.
+
 The CLI's diagnostic policy differs from an SDK host that rejects errors:
 
 - Invalid invocation or missing required flags, an unreadable or unparseable
-  JSON program, and an unknown event exit **2**.
+  JSON program, an unknown event, an invalid `--timeout-ms`/`--verdict`, and
+  a requested verdict that cannot be written exit **2**.
 - Static checker diagnostics are printed, but evaluation continues.
 - Refused emission prints diagnostics and **`{}`** with successful process
   status (fail-open). That invocation does not save `State` or execute
   returned journal/spawn effects. Run children may already have executed
   during evaluation; refusal does not roll them back.
+- A timeout prints its diagnostics and **`{}`** with successful process
+  status (fail-open), and commits no state or returned effects.
+- A block or allow is a successful evaluation (`exit 0`); its decision and
+  reason are structured in the contract and, when requested, the verdict.
 - On accepted emission, the CLI saves session state and executes returned
   effects. State-save failures and evaluation violations are diagnostics,
   not a guarantee of a nonzero exit.
 
-Do not infer semantic acceptance from process success alone. A host needing
-explicit checker/emitter rejection can enforce that policy through the SDK.
+Do not infer semantic acceptance or a block from process success alone. A
+host needing explicit checker/emitter rejection can enforce that policy
+through the SDK; a host delegating runtime decisions should read the
+contract or `--verdict`.
+
+### A4AA handoff
+
+A4AA installs the hook command returned by `ahe::install` and invokes
+`ahe run` per event. It should forward the harness contract to the host and
+read the verdict for its own accounting:
+
+```sh
+ahe run --program guard.json --harness claude --event pre_tool_use \
+    --state-dir "$STATE" --timeout-ms 5000 --verdict "$VERDICT" < event.json
+
+jq -r 'if .blocked then "block: \(.reasons | join("; "))"
+       elif .timed_out then "timeout: fail-open"
+       elif .emitted then "allow/observe: \(.decision)"
+       else "refused: \(.violations | join("; "))" end' "$VERDICT"
+```
+
+`crates/ahe/tests/a4aa_integration.rs` pins this handoff: install-plan
+command shape, structured block/allow reasons, bounded fail-open timeout,
+and structured emitter refusal — all with `exit 0` and without inferring the
+decision from the process status.
 
 ## Skills
 
