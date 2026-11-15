@@ -37,10 +37,15 @@ It runs only a deterministic in-process fixture, never the emitted command:
 cargo run -p ahe --example sdk
 ```
 
-Installation planning returns data without writing a harness configuration.
-AHE owns the declarations and installation catalog consumed by A4AA; A4AA
-retains session driving and callbacks. The host writes the returned artifacts
-and applies the harness's capabilities.
+Installation planning returns data without writing a harness configuration;
+`install::apply_plan` is the optional writer for hosts that want AHE to place
+the artifacts. It is selective (unrelated host hooks, config keys and JSONC
+comments survive), idempotent (a second apply changes no bytes), and
+transactional (a later artifact failure restores every file already written
+by that call). AHE owns the declarations and installation catalog consumed by
+A4AA; A4AA retains session driving and callbacks. The host either writes the
+returned artifacts itself or delegates to `apply_plan`, then applies the
+harness's capabilities.
 
 Evaluation preserves program ordering, but environment, time, file and Run
 expressions depend on their declared inputs; it is not a pure function of

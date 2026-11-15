@@ -345,7 +345,8 @@ is unprobed — never conflated with `unsupported`.
 | kimi | 7 wired: user_prompt_submit, pre/post_tool_use(+failure), permission_request, stop(+failure) | toml `[[hooks]]` shape |
 | opencode | idle (plugin) | plugin API: session.prompt; install writes observers on session.created / tool.execute.before/after (runtime unprobed) |
 | antigravity | 5 wired: pre/post_tool_use, user_prompt_submit (PreInvocation), post_agent_response (PostInvocation), stop | per-event contracts: decision/overwrite, injectSteps.ephemeralMessage, terminationBehavior; install bundle also carries SessionStart (runtime unprobed) |
-| dsh, commandcode | none observed | poll fallback only |
+| commandcode | 4 wired: session_start, pre/post_tool_use, stop | Claude-shape `~/.commandcode/settings.json hooks`; other events unprobed |
+| dsh | none observed | poll fallback only |
 
 ### 7.1 Upstream freshness self-check
 

@@ -213,8 +213,21 @@ const ANTIGRAVITY_ACTIONS: &[(ActionKind, Support)] = &[
     (ActionKind::Followup, Partial),
 ];
 
-// dsh / commandcode: no hook configuration surface found on this machine —
-// every event degrades to `poll`.
+// Command Code: probed — ~/.commandcode/settings.json carries a Claude-shape
+// `hooks` object with four wired keys (SessionStart, PreToolUse, PostToolUse,
+// Stop). Those four are Supported. Every other event is left out of this table
+// and therefore reports Unknown: the host's acceptance of them has not been
+// probed, and unprobed is not deficient. The installation descriptor accepts
+// exactly the same four keys, so the two layers cannot tell different stories.
+const COMMAND_CODE_EVENTS: &[(HookEvent, Support)] = &[
+    (HookEvent::SessionStart, S),
+    (HookEvent::PreToolUse, S),
+    (HookEvent::PostToolUse, S),
+    (HookEvent::Stop, S),
+];
+
+// dsh: no hook configuration surface found on this machine — every event
+// degrades to `poll`.
 const NO_SURFACE_EVENTS: &[(HookEvent, Support)] = &[
     (HookEvent::SessionStart, X),
     (HookEvent::SessionEnd, X),
@@ -290,9 +303,16 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             event_names: &[],
             payload_fields: &["invocationNum", "artifactDirectoryPath"],
         },
-        "dsh" | "commandcode" => HarnessCaps {
+        "dsh" => HarnessCaps {
             family: "generic",
             events: NO_SURFACE_EVENTS,
+            actions: &[],
+            event_names: &[],
+            payload_fields: &[],
+        },
+        "commandcode" => HarnessCaps {
+            family: "generic",
+            events: COMMAND_CODE_EVENTS,
             actions: &[],
             event_names: &[],
             payload_fields: &[],
@@ -347,6 +367,32 @@ mod tests {
             assert!(names.insert(*name), "duplicate harness {name}");
             assert!(capabilities(name).is_some(), "missing caps for {name}");
         }
+    }
+
+    #[test]
+    fn commandcode_declares_its_probed_four_key_surface() {
+        let caps = capabilities("commandcode").expect("commandcode caps");
+        assert_eq!(caps.family, "generic");
+        let mut supported = caps
+            .events
+            .iter()
+            .filter(|(_, support)| matches!(support, Support::Supported | Support::Partial))
+            .map(|(event, _)| *event)
+            .collect::<Vec<_>>();
+        supported.sort_by_key(|event| event.dsl_name());
+        let mut expected = vec![
+            HookEvent::SessionStart,
+            HookEvent::PreToolUse,
+            HookEvent::PostToolUse,
+            HookEvent::Stop,
+        ];
+        expected.sort_by_key(|event| event.dsl_name());
+        assert_eq!(supported, expected);
+        // The events outside the probed four remain unprobed (Unknown), not
+        // silently Unsupported.
+        assert_eq!(event("commandcode", HookEvent::UserPromptSubmit), U);
+        // dsh, unlike commandcode, still has no observed surface.
+        assert_eq!(event("dsh", HookEvent::Stop), X);
     }
 
     #[test]

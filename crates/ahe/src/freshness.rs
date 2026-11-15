@@ -811,6 +811,27 @@ const ANTIGRAVITY_SHEET: HarnessSheet = HarnessSheet {
     ],
 };
 
+// Command Code — the Claude-shape `hooks` object in
+// ~/.commandcode/settings.json. The four live keys were read from the local
+// file; payload fields beyond the event name have not been probed, so the
+// sheet does not claim any.
+const COMMAND_CODE_SHEET: HarnessSheet = HarnessSheet {
+    harness: "commandcode",
+    source:
+        "Command Code settings — ~/.commandcode/settings.json `hooks` (keys verified 2026-11-16)",
+    reviewed: "2026-11-16",
+    key_owner: KeyOwner::Emit,
+    envelope: &["hook_event_name"],
+    events: &[
+        ev!(SessionStart, "SessionStart", ["hook_event_name"]),
+        ev!(PreToolUse, "PreToolUse", ["hook_event_name"]),
+        ev!(PostToolUse, "PostToolUse", ["hook_event_name"]),
+        ev!(Stop, "Stop", ["hook_event_name"]),
+    ],
+    caps_fields: &[],
+    renamed: &[],
+};
+
 static SHEETS: &[HarnessSheet] = &[
     DEVIN_SHEET,
     CLAUDE_SHEET,
@@ -819,6 +840,7 @@ static SHEETS: &[HarnessSheet] = &[
     KIMI_SHEET,
     OPENCODE_SHEET,
     ANTIGRAVITY_SHEET,
+    COMMAND_CODE_SHEET,
 ];
 
 /// The reviewed upstream table. This is the authority the drift audit reads;
@@ -1306,6 +1328,7 @@ fn install_harness(harness: &str) -> Option<harnesses::Harness> {
         "kimi" => harnesses::KIMI_CODE,
         "opencode" => harnesses::OPENCODE,
         "antigravity" => harnesses::ANTIGRAVITY,
+        "commandcode" => harnesses::COMMAND_CODE,
         _ => return None,
     })
 }

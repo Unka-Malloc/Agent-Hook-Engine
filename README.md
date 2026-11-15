@@ -12,11 +12,12 @@ hooks. The design axioms and the complete formal specification (EBNF grammar,
 typing rules, big-step semantics, and proofs) live in
 [`docs/dsl-design.md`](docs/dsl-design.md).
 
-AHE owns hook declarations, installation planning and hook DSL lowering.
-A4AA consumes that installation contract and harness catalog while retaining
-Agent session driving and callbacks. The host writes returned installation
-artifacts, executes Agent sessions and applies the capabilities its harness
-supports.
+AHE owns hook declarations, installation planning, optional transactional
+installation writes and hook DSL lowering. A4AA consumes that installation
+contract and harness catalog while retaining Agent session driving and
+callbacks. The host writes returned installation artifacts (or delegates to
+`install::apply_plan`), executes Agent sessions and applies the capabilities
+its harness supports.
 
 Consume AHE through the Rust SDK or the per-event `ahe run` CLI; both share
 the runtime pipeline. The CLI persists session state but is not a resident
@@ -46,7 +47,10 @@ One `ahe` crate contains the shared library modules and the CLI:
   DSL: kebab-case `install::HookDecl`/`install::HookSurface` declarations
   lowered by `install::adapt` into user-home-relative artifacts and a
   support report; per-harness store descriptors live in
-  `install::harnesses`. Installation coverage is not runtime action
+  `install::harnesses`. `install::apply_plan` optionally writes a plan
+  transactionally: it is idempotent, adds only AHE's hook entries (keeping
+  unrelated hooks and JSONC comments), and rolls back already-written files
+  if a later artifact fails. Installation coverage is not runtime action
   support — `caps` stays authoritative for DSL actions
 - `bin/ahe` — the invocation entrypoint: stdin payload → run → contract
   JSON on stdout; state persists per session under `--state-dir`

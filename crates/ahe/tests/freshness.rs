@@ -10,9 +10,10 @@ use ahe::freshness::{self, KeyOwner};
 use ahe::install;
 use ahe::{HookEvent, Support};
 
-/// The harnesses the project commits to keeping reviewed. dsh/commandcode are
-/// deliberately absent: they expose no hook surface at all, so there is no
-/// event key to age.
+/// The harnesses the project commits to keeping reviewed. dsh is deliberately
+/// absent: it exposes no hook surface at all, so there is no event key to age.
+/// Command Code is present because its settings.json does carry a Claude-shape
+/// `hooks` surface.
 const TARGET_HARNESSES: &[&str] = &[
     "devin",
     "claude",
@@ -21,6 +22,7 @@ const TARGET_HARNESSES: &[&str] = &[
     "kimi",
     "opencode",
     "antigravity",
+    "commandcode",
 ];
 
 fn sheet(harness: &str) -> &'static freshness::HarnessSheet {
@@ -164,6 +166,7 @@ fn installation_descriptors_only_use_reviewed_events() {
             "kimi" => &install::harnesses::KIMI_CODE,
             "opencode" => &install::harnesses::OPENCODE,
             "antigravity" => &install::harnesses::ANTIGRAVITY,
+            "commandcode" => &install::harnesses::COMMAND_CODE,
             _ => unreachable!(),
         };
         let declared: Vec<install::HookEvent> = match &install_harness.surface {
@@ -189,4 +192,63 @@ fn installation_descriptors_only_use_reviewed_events() {
             );
         }
     }
+}
+
+#[test]
+fn commandcode_surface_choice_is_pinned_across_caps_install_and_sheet() {
+    // The freshness gap was an internal contradiction: `caps` said "no
+    // surface" while `install::harnesses::COMMAND_CODE` declared four native
+    // keys, and ~/.commandcode/settings.json really did carry them. The
+    // decision is that the surface exists. Pin all three layers to it so a
+    // future edit cannot quietly restore the old contradiction.
+    let caps = caps::capabilities("commandcode").expect("commandcode caps");
+    let dsl_event = |event: install::HookEvent| {
+        HookEvent::ALL
+            .iter()
+            .copied()
+            .find(|dsl| dsl.dsl_name().replace('_', "-") == event.kebab_name())
+            .unwrap_or_else(|| panic!("install event has no DSL twin: {event:?}"))
+    };
+    let supported = caps
+        .events
+        .iter()
+        .filter(|(_, support)| matches!(support, Support::Supported | Support::Partial))
+        .map(|(event, _)| *event)
+        .collect::<Vec<_>>();
+    let installed = match &install::harnesses::COMMAND_CODE.surface {
+        install::HookSurface::Claude { file, at, events } => {
+            assert_eq!(*file, ".commandcode/settings.json");
+            assert_eq!(*at, "hooks");
+            events.iter().copied().map(dsl_event).collect::<Vec<_>>()
+        }
+        _ => panic!("commandcode must keep its probed Claude-shape surface"),
+    };
+    assert_eq!(supported, installed);
+    assert_eq!(
+        supported.len(),
+        4,
+        "the probed surface is exactly four keys: {supported:?}"
+    );
+    let sheet = sheet("commandcode");
+    assert_eq!(sheet.key_owner, KeyOwner::Emit);
+    assert_eq!(
+        sheet
+            .events
+            .iter()
+            .map(|event| event.native)
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["SessionStart", "PreToolUse", "PostToolUse", "Stop"]
+            .into_iter()
+            .collect()
+    );
+    for event in sheet.events {
+        assert_eq!(caps.event_name(event.event), event.native);
+    }
+
+    // dsh keeps the no-surface decision; commandcode no longer shares it.
+    assert!(caps::capabilities("dsh")
+        .expect("dsh caps")
+        .events
+        .iter()
+        .all(|(_, support)| !matches!(support, Support::Supported | Support::Partial)));
 }

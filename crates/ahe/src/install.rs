@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
+pub mod apply;
 pub mod harnesses;
 
+pub use apply::{apply_plan, ApplyError, ApplyReport};
 pub use harnesses::{Harness, NativeStatus};
 
 // ------------------------- semantic declarations -------------------------

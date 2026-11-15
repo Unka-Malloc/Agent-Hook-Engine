@@ -1,7 +1,9 @@
 use ahe::install::{
-    adapt, harnesses, Artifact, HookDecl, HookEvent, HookIntent, HookSurface, InstallationPlan,
-    Support, WriteMode,
+    adapt, apply_plan, harnesses, ApplyError, Artifact, HookDecl, HookEvent, HookIntent,
+    HookSurface, InstallationPlan, Support, WriteMode,
 };
+use std::fs;
+use std::path::{Path, PathBuf};
 
 fn hook(event: HookEvent, command: &str) -> HookDecl {
     HookDecl {
@@ -618,4 +620,258 @@ fn installation_plan_serializes_for_foreign_hosts() {
             mode: WriteMode::JsonMerge { at: String::new() },
         }
     );
+}
+
+// ------------------------- transactional apply ----------------------------
+
+struct TempHome {
+    path: PathBuf,
+}
+
+impl TempHome {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ahe-install-{}-{tag}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("temp home");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read(&self, relative: &str) -> String {
+        fs::read_to_string(self.path.join(relative)).expect("read applied file")
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn plan_of(artifacts: Vec<Artifact>) -> InstallationPlan {
+    InstallationPlan {
+        artifacts,
+        report: Vec::new(),
+    }
+}
+
+fn artifact(plan: &InstallationPlan, path: &str) -> Artifact {
+    plan.artifacts
+        .iter()
+        .find(|artifact| artifact.path == Path::new(path))
+        .unwrap_or_else(|| panic!("{path} artifact"))
+        .clone()
+}
+
+#[test]
+fn apply_plan_is_idempotent_and_preserves_host_hooks_and_comments() {
+    let home = TempHome::new("idempotent");
+    let settings = home.path().join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let original = "{\n  // host comment outside the hook store\n  \"theme\": \"dark\",\n  \"hooks\": {\n    // keep the existing guard\n    \"PreToolUse\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"host-guard.sh\"}]}\n    ]\n  }\n}\n";
+    fs::write(&settings, original).unwrap();
+
+    let plan = adapt(
+        &harnesses::CLAUDE.surface,
+        &[
+            hook(HookEvent::PreToolUse, "guard.sh"),
+            hook(HookEvent::Stop, "receipt.sh"),
+        ],
+    );
+    let first = apply_plan(home.path(), &plan).expect("first apply");
+    assert_eq!(
+        first.changed,
+        vec![home.path().join(".claude/settings.json")]
+    );
+    assert!(first.unchanged.is_empty());
+
+    let after_first = home.read(".claude/settings.json");
+    assert!(after_first.contains("// host comment outside the hook store"));
+    assert!(after_first.contains("// keep the existing guard"));
+    assert!(after_first.contains("host-guard.sh"));
+    assert!(after_first.contains("guard.sh"));
+    assert!(after_first.contains("receipt.sh"));
+    assert_eq!(after_first.matches("\"host-guard.sh\"").count(), 1);
+    assert_eq!(after_first.matches("\"guard.sh\"").count(), 1);
+
+    let second = apply_plan(home.path(), &plan).expect("second apply");
+    assert!(second.changed.is_empty());
+    assert_eq!(
+        second.unchanged,
+        vec![home.path().join(".claude/settings.json")]
+    );
+    assert_eq!(home.read(".claude/settings.json"), after_first);
+}
+
+#[test]
+fn apply_plan_restores_an_existing_file_when_a_later_artifact_fails() {
+    let home = TempHome::new("rollback-existing");
+    let settings = home.path().join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let original =
+        "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"host.sh\"}]}]}}\n";
+    fs::write(&settings, original).unwrap();
+    // A regular file where the second artifact needs a directory makes its
+    // read fail after the first artifact has already been written.
+    fs::write(home.path().join(".blocked"), "not a directory").unwrap();
+
+    let mut artifacts = adapt(
+        &harnesses::CLAUDE.surface,
+        &[hook(HookEvent::Stop, "guard.sh")],
+    )
+    .artifacts;
+    artifacts.push(Artifact {
+        path: PathBuf::from(".blocked/settings.json"),
+        content: "{}\n".to_owned(),
+        mode: WriteMode::Create,
+    });
+
+    let error = apply_plan(home.path(), &plan_of(artifacts)).expect_err("apply must fail");
+    assert!(matches!(error, ApplyError::Read { .. }), "{error}");
+    assert_eq!(home.read(".claude/settings.json"), original);
+}
+
+#[test]
+fn apply_plan_removes_a_new_file_when_a_later_artifact_fails() {
+    let home = TempHome::new("rollback-new");
+    fs::write(home.path().join(".blocked"), "not a directory").unwrap();
+
+    let mut artifacts = adapt(
+        &harnesses::CLAUDE.surface,
+        &[hook(HookEvent::Stop, "guard.sh")],
+    )
+    .artifacts;
+    artifacts.push(Artifact {
+        path: PathBuf::from(".blocked/settings.json"),
+        content: "{}\n".to_owned(),
+        mode: WriteMode::Create,
+    });
+
+    assert!(apply_plan(home.path(), &plan_of(artifacts)).is_err());
+    assert!(!home.path().join(".claude/settings.json").exists());
+}
+
+#[test]
+fn apply_plan_rolls_back_an_earlier_write_when_a_later_document_does_not_parse() {
+    let home = TempHome::new("rollback-parse");
+    let codex = home.path().join(".codex/hooks.json");
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(&codex, "{ this is not json").unwrap();
+
+    let mut artifacts = adapt(
+        &harnesses::CLAUDE.surface,
+        &[hook(HookEvent::Stop, "guard.sh")],
+    )
+    .artifacts;
+    artifacts.extend(
+        adapt(
+            &harnesses::CODEX.surface,
+            &[hook(HookEvent::SessionStart, "start.sh")],
+        )
+        .artifacts,
+    );
+
+    let error = apply_plan(home.path(), &plan_of(artifacts)).expect_err("apply must fail");
+    assert!(matches!(error, ApplyError::Parse { .. }), "{error}");
+    assert!(!home.path().join(".claude/settings.json").exists());
+    assert_eq!(home.read(".codex/hooks.json"), "{ this is not json");
+}
+
+#[test]
+fn apply_plan_refuses_invalid_json_without_touching_the_document() {
+    let home = TempHome::new("invalid-json");
+    let settings = home.path().join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let original = "{\"hooks\": {\"Stop\": [}\n";
+    fs::write(&settings, original).unwrap();
+
+    let plan = adapt(
+        &harnesses::CLAUDE.surface,
+        &[hook(HookEvent::Stop, "guard.sh")],
+    );
+    let error = apply_plan(home.path(), &plan).expect_err("invalid JSON must be refused");
+    assert!(matches!(error, ApplyError::Parse { .. }), "{error}");
+    assert_eq!(home.read(".claude/settings.json"), original);
+}
+
+#[test]
+fn apply_plan_writes_owner_scoped_artifacts_idempotently() {
+    let home = TempHome::new("create-idempotent");
+    let plan = adapt(
+        &harnesses::PI.surface,
+        &[HookDecl {
+            intent: HookIntent::Notify,
+            ..hook(HookEvent::SessionStart, "start.sh")
+        }],
+    );
+    let first = apply_plan(home.path(), &plan).expect("first apply");
+    assert_eq!(
+        first.changed,
+        vec![home.path().join(".pi/agent/extensions/a4aa.ts")]
+    );
+    let written = home.read(".pi/agent/extensions/a4aa.ts");
+    assert!(written.contains("// @a4aa-managed"));
+    assert!(written.contains("start.sh"));
+
+    let second = apply_plan(home.path(), &plan).expect("second apply");
+    assert!(second.changed.is_empty());
+    assert_eq!(home.read(".pi/agent/extensions/a4aa.ts"), written);
+}
+
+#[test]
+fn apply_plan_preserves_unrelated_flat_store_keys_and_hooks() {
+    let home = TempHome::new("flat");
+    let store = home.path().join(".cursor/hooks.json");
+    fs::create_dir_all(store.parent().unwrap()).unwrap();
+    fs::write(
+        &store,
+        "{\n  \"version\": 1,\n  \"theme\": \"dark\",\n  \"hooks\": {\n    \"beforeSubmitPrompt\": [{\"command\": \"host.sh\"}]\n  }\n}\n",
+    )
+    .unwrap();
+
+    let plan = adapt(
+        &harnesses::CURSOR.surface,
+        &[hook(HookEvent::UserPromptSubmit, "route.sh")],
+    );
+    let report = apply_plan(home.path(), &plan).expect("apply flat store");
+    assert_eq!(report.changed, vec![home.path().join(".cursor/hooks.json")]);
+    let text = home.read(".cursor/hooks.json");
+    assert!(text.contains("\"version\": 1"));
+    assert!(text.contains("\"theme\": \"dark\""));
+    assert!(text.contains("host.sh"));
+    assert!(text.contains("route.sh"));
+    assert_eq!(text.matches("\"host.sh\"").count(), 1);
+    assert_eq!(text.matches("\"route.sh\"").count(), 1);
+}
+
+#[test]
+fn apply_plan_rejects_escaping_and_duplicate_targets() {
+    let home = TempHome::new("scope");
+    let escaping = plan_of(vec![Artifact {
+        path: PathBuf::from("../outside.json"),
+        content: "{}\n".to_owned(),
+        mode: WriteMode::Create,
+    }]);
+    let error = apply_plan(home.path(), &escaping).expect_err("escape must be refused");
+    assert!(matches!(error, ApplyError::Scope { .. }), "{error}");
+    assert!(!home.path().parent().unwrap().join("outside.json").exists());
+
+    let plan = adapt(
+        &harnesses::CLAUDE.surface,
+        &[hook(HookEvent::Stop, "guard.sh")],
+    );
+    let duplicate = plan_of(vec![artifact(&plan, ".claude/settings.json"); 2]);
+    let error = apply_plan(home.path(), &duplicate).expect_err("duplicate must be refused");
+    assert!(
+        matches!(error, ApplyError::DuplicateArtifact { .. }),
+        "{error}"
+    );
+    assert!(!home.path().join(".claude/settings.json").exists());
 }
