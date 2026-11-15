@@ -72,6 +72,26 @@ impl HookEvent {
             _ => unreachable!("unit variant serializes to its rename string"),
         }
     }
+
+    /// Native key in the Claude-dialect hook store (Claude Code, Codex,
+    /// Devin, Command Code, Grok). Exposed so the freshness audit can check
+    /// the installation key against the upstream sheet, not just the JSON
+    /// rendering.
+    pub fn claude_name(self) -> &'static str {
+        match self {
+            HookEvent::SessionStart => "SessionStart",
+            HookEvent::SessionEnd => "SessionEnd",
+            HookEvent::UserPromptSubmit => "UserPromptSubmit",
+            HookEvent::PreToolUse => "PreToolUse",
+            HookEvent::PostToolUse => "PostToolUse",
+            HookEvent::Stop => "Stop",
+            HookEvent::SubagentStart => "SubagentStart",
+            HookEvent::SubagentStop => "SubagentStop",
+            HookEvent::PermissionRequest => "PermissionRequest",
+            HookEvent::Notification => "Notification",
+            HookEvent::PostCompaction => "PostCompaction",
+        }
+    }
 }
 
 pub fn merge(base: &mut Vec<HookDecl>, overlay: Vec<HookDecl>) {
@@ -159,7 +179,7 @@ pub enum WriteMode {
 #[serde(rename_all = "camelCase", try_from = "ArtifactWire")]
 pub struct Artifact {
     /// Write target, confined to the home-relative scope — deserialization
-    /// holds the same line [`InstallationPlan::push`] holds at build time.
+    /// holds the same line `InstallationPlan::push` holds at build time.
     pub path: PathBuf,
     pub content: String,
     pub mode: WriteMode,
@@ -495,28 +515,11 @@ fn claude_hook_fragment(hooks: &[&HookDecl]) -> serde_json::Value {
             entry["matcher"] = serde_json::json!(matcher);
         }
         events
-            .entry(claude_event_name(hook.event))
+            .entry(hook.event.claude_name().to_owned())
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
             .expect("event list")
             .push(entry);
     }
     serde_json::json!({ "hooks": events })
-}
-
-fn claude_event_name(event: HookEvent) -> String {
-    match event {
-        HookEvent::SessionStart => "SessionStart",
-        HookEvent::SessionEnd => "SessionEnd",
-        HookEvent::UserPromptSubmit => "UserPromptSubmit",
-        HookEvent::PreToolUse => "PreToolUse",
-        HookEvent::PostToolUse => "PostToolUse",
-        HookEvent::Stop => "Stop",
-        HookEvent::SubagentStart => "SubagentStart",
-        HookEvent::SubagentStop => "SubagentStop",
-        HookEvent::PermissionRequest => "PermissionRequest",
-        HookEvent::Notification => "Notification",
-        HookEvent::PostCompaction => "PostCompaction",
-    }
-    .to_owned()
 }

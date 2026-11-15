@@ -8,40 +8,6 @@ use crate::eval::{Decision, Response};
 use crate::{ActionKind, HookEvent, Support};
 use serde_json::{Map, Value};
 
-/// The wire name for `ev` on this harness — `caps.event_names` overrides
-/// win over the family's default Pascal spelling.
-fn wire_name(caps: &caps::HarnessCaps, ev: HookEvent) -> &'static str {
-    if let Some((_, name)) = caps.event_names.iter().find(|(e, _)| *e == ev) {
-        return name;
-    }
-    pascal(ev)
-}
-
-fn pascal(ev: HookEvent) -> &'static str {
-    use HookEvent as E;
-    match ev {
-        E::SessionStart => "SessionStart",
-        E::SessionEnd => "SessionEnd",
-        E::UserPromptSubmit => "UserPromptSubmit",
-        E::PreToolUse => "PreToolUse",
-        E::PostToolUse => "PostToolUse",
-        E::PostToolUseFailure => "PostToolUseFailure",
-        E::PermissionRequest => "PermissionRequest",
-        E::Stop => "Stop",
-        E::StopFailure => "StopFailure",
-        E::SubagentStart => "SubagentStart",
-        E::SubagentStop => "SubagentStop",
-        E::PreCompaction => "PreCompact",
-        E::PostCompaction => "PostCompact",
-        E::Notification => "Notification",
-        E::Idle => "Idle",
-        E::TeammateIdle => "TeammateIdle",
-        E::PreShellExec => "PreShellExec",
-        E::PreMcpExec => "PreMcpExec",
-        E::PostAgentResponse => "PostAgentResponse",
-    }
-}
-
 /// Which action kinds did this response actually exercise?
 fn used_kinds(r: &Response) -> Vec<ActionKind> {
     let mut kinds = Vec::new();
@@ -266,7 +232,7 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
             // hookSpecificOutput always carries the event name, even on a
             // pass-through — hosts expect it populated unconditionally.
             let mut hso = Map::new();
-            hso.insert("hookEventName".into(), wire_name(&caps, ev).into());
+            hso.insert("hookEventName".into(), caps.event_name(ev).into());
             if !contexts.is_empty() {
                 hso.insert("additionalContext".into(), contexts.join("\n\n").into());
             }

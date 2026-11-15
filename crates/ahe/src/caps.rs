@@ -26,6 +26,34 @@ pub struct HarnessCaps {
     pub payload_fields: &'static [&'static str],
 }
 
+impl HarnessCaps {
+    /// The host-facing event key: a recorded override wins over the generic
+    /// family's Pascal spelling. emit lowers through this single authority so
+    /// the wire key and the freshness sheet can never disagree silently.
+    pub fn event_name(&self, ev: HookEvent) -> &'static str {
+        self.event_names
+            .iter()
+            .find(|(e, _)| *e == ev)
+            .map(|(_, name)| *name)
+            .unwrap_or_else(|| ev.pascal_name())
+    }
+}
+
+/// Every harness name [`capabilities`] answers for. Freshness checks use this
+/// registry to notice a new harness whose events are not yet reviewed
+/// upstream; a name here without a match arm would be a bug.
+pub const HARNESSES: &[&str] = &[
+    "devin",
+    "claude",
+    "codex",
+    "cursor",
+    "kimi",
+    "opencode",
+    "antigravity",
+    "dsh",
+    "commandcode",
+];
+
 // Devin: official lifecycle docs list eight events.
 const DEVIN_EVENTS: &[(HookEvent, Support)] = &[
     (HookEvent::SessionStart, S),
@@ -140,8 +168,15 @@ const KIMI_ACTIONS: &[(ActionKind, Support)] = &[
 ];
 
 // opencode: probed — plugin surface; session.idle wired via a session
-// plugin. The plugin event API exposes more event types (unprobed which).
-const OPENCODE_EVENTS: &[(HookEvent, Support)] = &[(HookEvent::Idle, S)];
+// plugin. Installation also writes observers on session.created /
+// tool.execute.before / tool.execute.after; their runtime contract is
+// unprobed, so they are `Unknown`, not `Unsupported` and not `Supported`.
+const OPENCODE_EVENTS: &[(HookEvent, Support)] = &[
+    (HookEvent::SessionStart, U),
+    (HookEvent::PreToolUse, U),
+    (HookEvent::PostToolUse, U),
+    (HookEvent::Idle, S),
+];
 
 const OPENCODE_ACTIONS: &[(ActionKind, Support)] = &[
     (ActionKind::Followup, S), // session.prompt API → followup_message field
@@ -154,8 +189,10 @@ const OPENCODE_ACTIONS: &[(ActionKind, Support)] = &[
 // JSON contracts: PreToolUse→decision+reason+overwrite, PostToolUse→{} only,
 // PreInvocation→injectSteps[].ephemeralMessage,
 // PostInvocation→injectSteps[].ephemeralMessage+terminationBehavior,
-// Stop→decision:continue.
+// Stop→decision:continue. The installation bundle also carries SessionStart;
+// its runtime contract is unprobed, hence Unknown.
 const ANTIGRAVITY_EVENTS: &[(HookEvent, Support)] = &[
+    (HookEvent::SessionStart, U),
     (HookEvent::PreToolUse, S),
     (HookEvent::PostToolUse, S),
     (HookEvent::UserPromptSubmit, S),  // PreInvocation
@@ -299,5 +336,40 @@ mod tests {
     fn unprobed_is_not_unsupported() {
         assert_eq!(event("cursor", HookEvent::SubagentStop), U);
         assert_eq!(event("dsh", HookEvent::Stop), X);
+    }
+
+    #[test]
+    fn the_registry_matches_the_capability_dispatch() {
+        // A harness in the registry without a match arm would let the
+        // freshness audit skip it silently; keep the two in lockstep.
+        let mut names = std::collections::BTreeSet::new();
+        for name in HARNESSES {
+            assert!(names.insert(*name), "duplicate harness {name}");
+            assert!(capabilities(name).is_some(), "missing caps for {name}");
+        }
+    }
+
+    #[test]
+    fn recorded_overrides_win_over_the_generic_spelling() {
+        // Devin and Claude both carry compaction events but spell them
+        // differently — the override is the only authority emit may read.
+        assert_eq!(
+            capabilities("devin")
+                .expect("devin")
+                .event_name(HookEvent::PostCompaction),
+            "PostCompaction"
+        );
+        assert_eq!(
+            capabilities("claude")
+                .expect("claude")
+                .event_name(HookEvent::PostCompaction),
+            "PostCompact"
+        );
+        assert_eq!(
+            capabilities("codex")
+                .expect("codex")
+                .event_name(HookEvent::Stop),
+            "Stop"
+        );
     }
 }

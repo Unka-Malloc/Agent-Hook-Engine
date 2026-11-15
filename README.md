@@ -39,6 +39,9 @@ One `ahe` crate contains the shared library modules and the CLI:
   `terminationBehavior`, Stop → `decision`), failing closed on
   Unsupported/Unknown action kinds
 - `caps` — the probed per-harness capability matrix
+- `freshness` — the reviewed upstream hook-key sheet (native event keys,
+  payload fields, renames) plus the drift audit that pins `caps` and
+  `install` to it
 - `install` — hook *installation*, a contract separate from the runtime
   DSL: kebab-case `install::HookDecl`/`install::HookSurface` declarations
   lowered by `install::adapt` into user-home-relative artifacts and a

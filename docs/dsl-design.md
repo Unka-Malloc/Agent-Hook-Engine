@@ -343,6 +343,37 @@ is unprobed — never conflated with `unsupported`.
 | codex | 8 wired: session_start(source-matched), user_prompt_submit, pre/post_tool_use, permission_request, subagent_start/stop, stop | `source` field on session_start |
 | cursor | 9 wired: session_start, user_prompt_submit, pre/post_tool_use(+failure), pre_shell_exec, pre_mcp_exec, post_agent_response, stop | flat `{"continue":true}` contract; followup_message |
 | kimi | 7 wired: user_prompt_submit, pre/post_tool_use(+failure), permission_request, stop(+failure) | toml `[[hooks]]` shape |
-| opencode | idle (plugin) | plugin API: session.prompt |
-| antigravity | 5 wired: pre/post_tool_use, user_prompt_submit (PreInvocation), post_agent_response (PostInvocation), stop | per-event contracts: decision/overwrite, injectSteps.ephemeralMessage, terminationBehavior |
+| opencode | idle (plugin) | plugin API: session.prompt; install writes observers on session.created / tool.execute.before/after (runtime unprobed) |
+| antigravity | 5 wired: pre/post_tool_use, user_prompt_submit (PreInvocation), post_agent_response (PostInvocation), stop | per-event contracts: decision/overwrite, injectSteps.ephemeralMessage, terminationBehavior; install bundle also carries SessionStart (runtime unprobed) |
 | dsh, commandcode | none observed | poll fallback only |
+
+### 7.1 Upstream freshness self-check
+
+`caps` records what the engine *claims*; it cannot by itself notice that a
+host renamed a key. `freshness::SHEETS` is the human-reviewed snapshot that
+closes that gap. Each target harness row records:
+
+- the host-native event key for every DSL event it fires,
+- the payload fields that event documents (plus the payload envelope),
+- the host-specific fields beyond the envelope, which must equal
+  `HarnessCaps::payload_fields`,
+- keys upstream renamed or retired (`from` → `to`), and
+- the source and `reviewed` date of the comparison.
+
+`freshness::audit()` compares the sheet with every layer that names a key:
+
+```
+sheet ── event exists in caps?          (else CapsEventMissing)
+      ── every caps Supported/Partial?  (else CapsSupportUnreviewed)
+      ── native key == caps wire name   (generic dialect only, key_owner Emit)
+      ── caps fields == sheet fields
+      ── install event has a sheet row, install key == native key
+      ── retired `from` is not live; `to` is live
+      ── every DSL event is observed on some target harness
+      ── every harness claiming hook support has a sheet
+```
+
+The audit is offline and deterministic — no host probing at test time. When
+a host ships a hook change, update the row and its `reviewed` date in the
+same change; the test suite fails until `caps`, `install::harnesses` and the
+sheet agree again.

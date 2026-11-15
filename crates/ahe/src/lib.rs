@@ -14,6 +14,7 @@ pub mod caps;
 pub mod check;
 pub mod emit;
 pub mod eval;
+pub mod freshness;
 pub mod install;
 pub mod model;
 
@@ -62,6 +63,89 @@ pub enum HookEvent {
     PreMcpExec,
     /// Cursor fires after each agent response (`afterAgentResponse`).
     PostAgentResponse,
+}
+
+impl HookEvent {
+    /// Every DSL lifecycle event, in declaration order. Freshness checks
+    /// iterate this to prove each event has an upstream observation.
+    pub const ALL: &'static [HookEvent] = &[
+        HookEvent::SessionStart,
+        HookEvent::SessionEnd,
+        HookEvent::UserPromptSubmit,
+        HookEvent::PreToolUse,
+        HookEvent::PostToolUse,
+        HookEvent::PostToolUseFailure,
+        HookEvent::PermissionRequest,
+        HookEvent::Stop,
+        HookEvent::StopFailure,
+        HookEvent::SubagentStart,
+        HookEvent::SubagentStop,
+        HookEvent::PreCompaction,
+        HookEvent::PostCompaction,
+        HookEvent::Notification,
+        HookEvent::Idle,
+        HookEvent::TeammateIdle,
+        HookEvent::PreShellExec,
+        HookEvent::PreMcpExec,
+        HookEvent::PostAgentResponse,
+    ];
+
+    /// The DSL spelling — the same snake_case string serde uses for the
+    /// `on` key. Kept explicit rather than allocating through serde on every
+    /// program step; a test pins the two spellings together.
+    pub fn dsl_name(self) -> &'static str {
+        use HookEvent as E;
+        match self {
+            E::SessionStart => "session_start",
+            E::SessionEnd => "session_end",
+            E::UserPromptSubmit => "user_prompt_submit",
+            E::PreToolUse => "pre_tool_use",
+            E::PostToolUse => "post_tool_use",
+            E::PostToolUseFailure => "post_tool_use_failure",
+            E::PermissionRequest => "permission_request",
+            E::Stop => "stop",
+            E::StopFailure => "stop_failure",
+            E::SubagentStart => "subagent_start",
+            E::SubagentStop => "subagent_stop",
+            E::PreCompaction => "pre_compaction",
+            E::PostCompaction => "post_compaction",
+            E::Notification => "notification",
+            E::Idle => "idle",
+            E::TeammateIdle => "teammate_idle",
+            E::PreShellExec => "pre_shell_exec",
+            E::PreMcpExec => "pre_mcp_exec",
+            E::PostAgentResponse => "post_agent_response",
+        }
+    }
+
+    /// The default host spelling on the generic (Claude-dialect) family.
+    /// Harnesses whose wire key diverges record an override in
+    /// [`caps::HarnessCaps::event_names`]; the freshness sheet is the
+    /// cross-check that neither side drifts from upstream.
+    pub fn pascal_name(self) -> &'static str {
+        use HookEvent as E;
+        match self {
+            E::SessionStart => "SessionStart",
+            E::SessionEnd => "SessionEnd",
+            E::UserPromptSubmit => "UserPromptSubmit",
+            E::PreToolUse => "PreToolUse",
+            E::PostToolUse => "PostToolUse",
+            E::PostToolUseFailure => "PostToolUseFailure",
+            E::PermissionRequest => "PermissionRequest",
+            E::Stop => "Stop",
+            E::StopFailure => "StopFailure",
+            E::SubagentStart => "SubagentStart",
+            E::SubagentStop => "SubagentStop",
+            E::PreCompaction => "PreCompact",
+            E::PostCompaction => "PostCompact",
+            E::Notification => "Notification",
+            E::Idle => "Idle",
+            E::TeammateIdle => "TeammateIdle",
+            E::PreShellExec => "PreShellExec",
+            E::PreMcpExec => "PreMcpExec",
+            E::PostAgentResponse => "PostAgentResponse",
+        }
+    }
 }
 
 /// The kind of an action step — the capability-matrix key, since the
@@ -114,5 +198,21 @@ mod tests {
             serde_json::from_str::<HookEvent>("\"session_end\"").unwrap(),
             HookEvent::SessionEnd
         );
+    }
+
+    #[test]
+    fn explicit_spellings_match_serde_and_stay_unique() {
+        // `dsl_name` is the non-allocating twin of serde's snake_case rename;
+        // a divergence would make checks and programs disagree about an event.
+        let mut dsl = std::collections::BTreeSet::new();
+        let mut pascal = std::collections::BTreeSet::new();
+        for &event in HookEvent::ALL {
+            let serde_name = serde_json::to_value(event).unwrap();
+            assert_eq!(serde_name, event.dsl_name(), "{event:?}");
+            assert!(dsl.insert(event.dsl_name()), "{event:?}");
+            assert!(pascal.insert(event.pascal_name()), "{event:?}");
+        }
+        // The union vocabulary is exhaustive over the enum.
+        assert_eq!(dsl.len(), HookEvent::ALL.len());
     }
 }
