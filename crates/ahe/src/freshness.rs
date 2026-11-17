@@ -1307,6 +1307,7 @@ fn surface_keys(surface: &HookSurface) -> SurfaceKeys<'_> {
         }
         HookSurface::NamedBundle { map, .. }
         | HookSurface::Flat { map, .. }
+        | HookSurface::FlatBundle { map, .. }
         | HookSurface::Extension { map, .. } => SurfaceKeys::Mapped(map),
     }
 }

@@ -207,6 +207,51 @@ fn cursor_flat_store_maps_the_prompt_event() {
     );
 }
 
+// ------------------------------- copilot -----------------------------------
+
+#[test]
+fn copilot_bundle_writes_typed_bash_entries_with_timeout_sec() {
+    let plan = adapt(
+        &harnesses::COPILOT.surface,
+        &[
+            HookDecl {
+                matcher: Some("shell".into()),
+                timeout: Some(15),
+                ..hook(HookEvent::PreToolUse, "guard.sh")
+            },
+            hook(HookEvent::SessionStart, "start.sh"),
+            hook(HookEvent::Stop, "receipt.sh"),
+            hook(HookEvent::PostCompaction, "compact.sh"),
+        ],
+    );
+    let artifact = plan
+        .artifacts
+        .iter()
+        .find(|a| a.path == std::path::Path::new(".copilot/hooks/a4aa.json"))
+        .expect("copilot bundle artifact");
+    assert!(matches!(artifact.mode, WriteMode::Create));
+    let doc: serde_json::Value = serde_json::from_str(&artifact.content).unwrap();
+    assert_eq!(doc["version"], 1);
+    let pre_tool = &doc["hooks"]["preToolUse"][0];
+    assert_eq!(pre_tool["type"], "command");
+    assert_eq!(pre_tool["bash"], "guard.sh");
+    assert_eq!(pre_tool["matcher"], "shell");
+    assert_eq!(pre_tool["timeoutSec"], 15);
+    assert_eq!(doc["hooks"]["sessionStart"][0]["bash"], "start.sh");
+    let stop = &doc["hooks"]["agentStop"][0];
+    assert_eq!(stop["bash"], "receipt.sh");
+    // An undeclared bound stays absent — Copilot's own 30s default applies.
+    assert!(stop.get("timeoutSec").is_none());
+    for item in ["hooks.pre-tool-use", "hooks.session-start", "hooks.stop"] {
+        assert_eq!(support(&plan, item), Some(Support::Adapted), "{item}");
+    }
+    // Copilot fires preCompact only; post-compaction reports unsupported.
+    assert_eq!(
+        support(&plan, "hooks.post-compaction"),
+        Some(Support::Unsupported)
+    );
+}
+
 // ---------------------------- antigravity ----------------------------------
 
 #[test]

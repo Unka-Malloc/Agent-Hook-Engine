@@ -89,13 +89,30 @@ pub const COMMAND_CODE: Harness = Harness {
     native_note: "Claude-shape settings.json hooks",
 };
 
+// `~/.copilot/hooks/*.json` — one versioned flat bundle per file with
+// `{type:"command",bash,timeoutSec}` entries (GitHub Copilot hooks reference,
+// reviewed 2026-11-18). `agentStop` is the per-turn stop event; `PostCompaction`
+// has no native counterpart (Copilot fires only `preCompact`) and reports
+// unsupported.
 pub const COPILOT: Harness = Harness {
-    surface: HookSurface::None,
-    config_path:
-        "{home}/.copilot/hooks/*.json — {version:1,hooks:{Event:[{type,bash,timeoutSec}]}}, unadapted",
-    native_status: NativeStatus::Unadapted,
-    native_note:
-        "~/.copilot/hooks/*.json {version,hooks:{Event:[{type:command,bash,timeoutSec}]}} — bash-field shape not carded",
+    surface: HookSurface::FlatBundle {
+        dir: ".copilot/hooks",
+        map: &[
+            (HookEvent::SessionStart, "sessionStart"),
+            (HookEvent::SessionEnd, "sessionEnd"),
+            (HookEvent::UserPromptSubmit, "userPromptSubmitted"),
+            (HookEvent::PreToolUse, "preToolUse"),
+            (HookEvent::PostToolUse, "postToolUse"),
+            (HookEvent::Stop, "agentStop"),
+            (HookEvent::SubagentStart, "subagentStart"),
+            (HookEvent::SubagentStop, "subagentStop"),
+            (HookEvent::PermissionRequest, "permissionRequest"),
+            (HookEvent::Notification, "notification"),
+        ],
+    },
+    config_path: "{home}/.copilot/hooks/*.json",
+    native_status: NativeStatus::Native,
+    native_note: "flat bundles {version:1,hooks:{Event:[{type:command,bash,timeoutSec}]}}",
 };
 
 pub const CURSOR: Harness = Harness {

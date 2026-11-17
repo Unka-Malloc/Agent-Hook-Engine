@@ -175,6 +175,7 @@ fn installation_descriptors_only_use_reviewed_events() {
             | install::HookSurface::ClaudeBundle { events, .. } => events.to_vec(),
             install::HookSurface::NamedBundle { map, .. }
             | install::HookSurface::Flat { map, .. }
+            | install::HookSurface::FlatBundle { map, .. }
             | install::HookSurface::Extension { map, .. } => {
                 map.iter().map(|(event, _)| *event).collect()
             }

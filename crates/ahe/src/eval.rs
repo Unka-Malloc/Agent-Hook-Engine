@@ -1095,7 +1095,7 @@ mod tests {
             "deadline did not bound the child: {:?}",
             started.elapsed()
         );
-        assert!(s.checkpoints.get("after").is_none());
+        assert!(!s.checkpoints.contains_key("after"));
         assert!(
             r.violations
                 .iter()

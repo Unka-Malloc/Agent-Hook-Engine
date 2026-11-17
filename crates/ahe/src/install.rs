@@ -150,6 +150,17 @@ pub enum HookSurface {
         file: &'static str,
         map: &'static [(HookEvent, &'static str)],
     },
+    /// Copilot's bundle dialect: the same versioned flat document as
+    /// [`HookSurface::Flat`], but one owner file per bundle under `dir`
+    /// (`<dir>/<owner>.json`) and command entries spelled the host's way —
+    /// `{type:"command",bash,matcher?,timeoutSec?}`. An entry is emitted as
+    /// `bash` only: `powershell` is a parallel native field the declaration
+    /// language does not carry, so Windows-only scripts stay a host-side
+    /// concern, not an invented translation. `map` translates event names.
+    FlatBundle {
+        dir: &'static str,
+        map: &'static [(HookEvent, &'static str)],
+    },
     /// Code-extension agents: hooks are generated code units (Pi
     /// extensions, OpenCode plugins), not config.
     Extension {
@@ -404,6 +415,49 @@ pub fn adapt(surface: &HookSurface, hooks: &[HookDecl]) -> InstallationPlan {
                     )
                     .unwrap_or_default(),
                     WriteMode::JsonMerge { at: String::new() },
+                );
+            }
+        }
+        HookSurface::FlatBundle { dir, map } => {
+            let mut hooks_map = serde_json::Map::new();
+            let mut any = false;
+            for hook in hooks {
+                match map.iter().find(|(event, _)| *event == hook.event) {
+                    Some((_, name)) => {
+                        any = true;
+                        let mut entry = serde_json::json!({
+                            "type": "command",
+                            "bash": hook.command,
+                        });
+                        if let Some(matcher) = &hook.matcher {
+                            entry["matcher"] = serde_json::json!(matcher);
+                        }
+                        if let Some(timeout) = hook.timeout {
+                            entry["timeoutSec"] = serde_json::json!(timeout);
+                        }
+                        hooks_map
+                            .entry(name.to_string())
+                            .or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut()
+                            .expect("event list")
+                            .push(entry);
+                        plan.report(item(hook), Support::Adapted, None);
+                    }
+                    None => plan.report(
+                        item(hook),
+                        Support::Unsupported,
+                        Some("no bundle event equivalent"),
+                    ),
+                }
+            }
+            if any {
+                plan.push(
+                    &format!("{dir}/a4aa.json"),
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "version": 1, "hooks": hooks_map }),
+                    )
+                    .unwrap_or_default(),
+                    WriteMode::Create,
                 );
             }
         }
