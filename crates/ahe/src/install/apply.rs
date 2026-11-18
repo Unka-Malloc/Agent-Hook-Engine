@@ -64,6 +64,13 @@ pub enum ApplyError {
         failure: Box<ApplyError>,
         restores: Vec<String>,
     },
+    /// The bytes a prepared read recorded no longer match the file — the
+    /// registered baseline drifted between the check and the apply, so the
+    /// caller must stop, re-check and re-ledger rather than merge onto a
+    /// baseline the uninstall cannot reproduce.
+    BaselineDrift {
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for ApplyError {
@@ -93,6 +100,13 @@ impl fmt::Display for ApplyError {
                     f,
                     "{failure}; rollback also failed: {}",
                     restores.join("; ")
+                )
+            }
+            ApplyError::BaselineDrift { path } => {
+                write!(
+                    f,
+                    "registered baseline for {} changed between check and apply; re-check required",
+                    path.display()
                 )
             }
         }
@@ -177,7 +191,7 @@ pub(crate) fn apply_plan_prepared(
             ));
         }
 
-        let existing = read_existing(&path).map_err(|source| {
+        let existing = read_confined(root, &artifact.path).map_err(|source| {
             rollback(
                 root,
                 ApplyError::Read {
@@ -187,12 +201,26 @@ pub(crate) fn apply_plan_prepared(
                 &applied,
             )
         })?;
-        let prepared_doc = prepared
-            .get(index)
-            .filter(|target| {
-                target.read.as_ref().ok().and_then(|t| t.as_deref()) == existing.as_deref()
-            })
-            .and_then(|target| target.doc.clone());
+        let prepared_doc = match prepared.get(index) {
+            // The registered baseline still matches — reuse its parse.
+            Some(target) => match &target.read {
+                Ok(text) if text.as_deref() == existing.as_deref() => target.doc.clone(),
+                // It drifted: merging now would build on a snapshot the
+                // ledger does not describe — stop and make the caller
+                // re-check and re-register.
+                Ok(_) => {
+                    return Err(rollback(
+                        root,
+                        ApplyError::BaselineDrift { path: path.clone() },
+                        &applied,
+                    ));
+                }
+                // A failed prepared read was already reported by the
+                // conflict pass; the live read decides.
+                Err(_) => None,
+            },
+            None => None,
+        };
         let desired = desired_content(existing.as_deref(), prepared_doc, artifact, &path)
             .map_err(|e| rollback(root, e, &applied))?;
 
@@ -265,11 +293,16 @@ fn target_path(root: &Path, artifact: &Artifact) -> Result<PathBuf, ApplyError> 
 // Artifact paths are textual and scope-checked, but `root.join(path)` alone
 // does not confine: a symlinked parent component lets a target cross the
 // declared root, and `fs::write` on a predictable temp name follows a
-// planted symlink. Every touch below resolves each path component with
-// no-follow handling, creates missing directories itself, and writes
-// exclusively-created temp files. Rollback and uninstall use the same
-// primitives, so a component swapped for a symlink mid-transaction refuses
-// rather than restoring outside the root.
+// planted symlink. Where the platform allows it (unix), every touch below
+// is *anchored*: the trusted root is opened once as a directory handle and
+// every component is resolved relative to an open fd with `O_NOFOLLOW`, so
+// a concurrently replaced ancestor cannot redirect a read, write, rename
+// or unlink — the fd pins the directory itself, not its name. Missing
+// directories are created owner-only through `mkdirat`, temp files are
+// exclusively created inside the anchored directory, and the rename is
+// directory-relative. Rollback and uninstall use the same primitives, so a
+// component swapped for a symlink mid-transaction refuses rather than
+// restoring outside the root.
 
 /// Resolve `relative` beneath `root`, refusing any existing component that
 /// is a symlink — parent directories and the target alike. Missing
@@ -299,9 +332,512 @@ pub(crate) fn confined_path(root: &Path, relative: &Path) -> io::Result<PathBuf>
     Ok(resolved)
 }
 
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+mod anchored {
+    //! Root-anchored, no-follow file operations. Every component resolves
+    //! relative to an open directory handle: a concurrently swapped
+    //! ancestor can no longer redirect the operation, because the fd pins
+    //! the directory itself rather than its path. std lacks `openat`, so
+    //! the four syscalls this needs are declared directly.
+
+    use std::ffi::{CStr, CString};
+    use std::fs;
+    use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+    use std::path::{Component, Path, PathBuf};
+
+    extern "C" {
+        // `openat` is C-variadic (the mode lives behind `...`); on the
+        // Darwin arm64 ABI variadic arguments come off the stack, so a
+        // fixed-arity declaration would hand the kernel garbage.
+        fn openat(dirfd: RawFd, path: *const std::ffi::c_char, flags: i32, ...) -> i32;
+        fn mkdirat(dirfd: RawFd, path: *const std::ffi::c_char, mode: u32) -> i32;
+        fn renameat(
+            olddirfd: RawFd,
+            old: *const std::ffi::c_char,
+            newdirfd: RawFd,
+            new: *const std::ffi::c_char,
+        ) -> i32;
+        fn unlinkat(dirfd: RawFd, path: *const std::ffi::c_char, flags: i32) -> i32;
+    }
+
+    /// Process-relative `openat` base — identical on both targets.
+    const AT_FDCWD: RawFd = -100;
+
+    #[cfg(target_os = "macos")]
+    mod oflags {
+        pub const RDONLY: i32 = 0x0000;
+        pub const WRONLY: i32 = 0x0001;
+        pub const CREAT: i32 = 0x0200;
+        pub const EXCL: i32 = 0x0800;
+        pub const NOFOLLOW: i32 = 0x0100;
+        pub const DIRECTORY: i32 = 0x0010_0000;
+        pub const CLOEXEC: i32 = 0x0100_0000;
+    }
+
+    #[cfg(target_os = "linux")]
+    mod oflags {
+        pub const RDONLY: i32 = 0;
+        pub const WRONLY: i32 = 0o1;
+        pub const CREAT: i32 = 0o100;
+        pub const EXCL: i32 = 0o200;
+        pub const NOFOLLOW: i32 = 0o400000;
+        pub const DIRECTORY: i32 = 0o200000;
+        pub const CLOEXEC: i32 = 0o2000000;
+    }
+
+    fn last() -> io::Error {
+        io::Error::last_os_error()
+    }
+
+    fn c_name(name: &std::ffi::OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path component contains NUL"))
+    }
+
+    fn from_fd(fd: i32) -> io::Result<fs::File> {
+        if fd < 0 {
+            return Err(last());
+        }
+        // The descriptor is exclusively owned from this point.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    /// Open `name` as a directory relative to `dirfd`, never through a
+    /// symlink; optionally create it owner-only first. A race-lost
+    /// `mkdirat` simply re-opens — the winner's mode is kept only when it
+    /// is a real directory.
+    fn open_dir_at(dirfd: RawFd, name: &CStr, create: bool) -> io::Result<fs::File> {
+        use oflags::*;
+        let flags = RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC;
+        let fd = unsafe { openat(dirfd, name.as_ptr(), flags, 0) };
+        if fd >= 0 {
+            return from_fd(fd);
+        }
+        let error = last();
+        if !(create && error.kind() == io::ErrorKind::NotFound) {
+            return Err(error);
+        }
+        if unsafe { mkdirat(dirfd, name.as_ptr(), 0o700) } != 0 {
+            let error = last();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        let fd = unsafe { openat(dirfd, name.as_ptr(), flags, 0) };
+        from_fd(fd)
+    }
+
+    /// The fd of the caller-trusted root — opened once so a rename of the
+    /// root's own name cannot move the anchor.
+    fn anchor(root: &Path) -> io::Result<fs::File> {
+        let path = c_name(root.as_os_str())?;
+        let fd = unsafe {
+            openat(
+                AT_FDCWD,
+                path.as_ptr(),
+                oflags::RDONLY | oflags::DIRECTORY | oflags::CLOEXEC,
+                0,
+            )
+        };
+        from_fd(fd)
+    }
+
+    /// The directory fd at `relative` beneath `root`: each component opens
+    /// relative to the previous fd with no-follow semantics, so a swapped
+    /// ancestor fails `ENOTDIR`/`ELOOP` at the level it was replaced
+    /// rather than redirecting anything that follows.
+    pub(super) fn open_beneath(root: &Path, relative: &Path, create: bool) -> io::Result<fs::File> {
+        let mut dir = anchor(root)?;
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("confined path {} is not root-relative", relative.display()),
+                ));
+            };
+            let name = c_name(name)?;
+            dir = open_dir_at(dir.as_raw_fd(), &name, create)?;
+        }
+        Ok(dir)
+    }
+
+    /// `fstat` through the anchored no-follow open — provenance checks
+    /// read the inode the confined chain resolved, never a swapped name.
+    pub(super) fn metadata_beneath(root: &Path, relative: &Path) -> io::Result<fs::Metadata> {
+        let (parent, name) = split(relative)?;
+        let dir = open_beneath(root, &parent, false)?;
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                oflags::RDONLY | oflags::NOFOLLOW | oflags::CLOEXEC,
+                0,
+            )
+        };
+        from_fd(fd)?.metadata()
+    }
+
+    /// `readdir` needs the raw `dirent` — layout differs per platform, but
+    /// `d_name` is nul-terminated inside the record either way.
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct Dirent {
+        d_ino: u64,
+        d_seekoff: u64,
+        d_reclen: u16,
+        d_namlen: u16,
+        d_type: u8,
+        d_name: [u8; 256],
+    }
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct Dirent {
+        d_ino: u64,
+        d_off: i64,
+        d_reclen: u16,
+        d_type: u8,
+        d_name: [u8; 256],
+    }
+
+    extern "C" {
+        fn fdopendir(fd: RawFd) -> *mut std::ffi::c_void;
+        fn readdir(dirp: *mut std::ffi::c_void) -> *mut Dirent;
+        fn closedir(dirp: *mut std::ffi::c_void) -> i32;
+        // `fcntl` is C-variadic — see the `openat` declaration.
+        fn fcntl(fd: RawFd, cmd: i32, ...) -> i32;
+        #[cfg(target_os = "macos")]
+        fn __error() -> *mut i32;
+        #[cfg(target_os = "linux")]
+        fn __errno_location() -> *mut i32;
+    }
+
+    fn errno() -> *mut i32 {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            __error()
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            __errno_location()
+        }
+    }
+
+    /// Entry names of the directory at `relative` beneath `root`, listed
+    /// through the pinned fd itself: `fdopendir` consumes a dup of the
+    /// descriptor, so the listing can never drift onto a replacement
+    /// directory the way a path lookup could.
+    pub(super) fn list_beneath(root: &Path, relative: &Path) -> io::Result<Vec<String>> {
+        const F_DUPFD_CLOEXEC: i32 = if cfg!(target_os = "linux") { 1030 } else { 67 };
+        let dir = open_beneath(root, relative, false)?;
+        let dup = unsafe { fcntl(dir.as_raw_fd(), F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(last());
+        }
+        let dirp = unsafe { fdopendir(dup) };
+        if dirp.is_null() {
+            let error = last();
+            unsafe { libc_close(dup) };
+            return Err(error);
+        }
+        struct DirGuard(*mut std::ffi::c_void);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                unsafe { closedir(self.0) };
+            }
+        }
+        let _guard = DirGuard(dirp);
+        let mut names = Vec::new();
+        loop {
+            unsafe { *errno() = 0 };
+            let entry = unsafe { readdir(dirp) };
+            if entry.is_null() {
+                if unsafe { *errno() } != 0 {
+                    return Err(last());
+                }
+                return Ok(names);
+            }
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr().cast()) }
+                .to_string_lossy()
+                .into_owned();
+            if name != "." && name != ".." {
+                names.push(name);
+            }
+        }
+    }
+
+    extern "C" {
+        fn close(fd: RawFd) -> i32;
+    }
+    unsafe fn libc_close(fd: RawFd) {
+        close(fd);
+    }
+
+    /// (parent directory, leaf name) split for a confined relative path.
+    fn split(relative: &Path) -> io::Result<(PathBuf, CString)> {
+        let leaf = relative.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "confined path has no file name",
+            )
+        })?;
+        Ok((
+            relative.parent().unwrap_or(Path::new("")).to_path_buf(),
+            c_name(leaf)?,
+        ))
+    }
+
+    /// `read_to_string` beneath `root` — `NotFound` (of the file or any
+    /// parent directory) maps to `None`, matching `read_existing`.
+    pub(super) fn read_beneath(root: &Path, relative: &Path) -> io::Result<Option<String>> {
+        let (parent, name) = split(relative)?;
+        let dir = match open_beneath(root, &parent, false) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                oflags::RDONLY | oflags::NOFOLLOW | oflags::CLOEXEC,
+                0,
+            )
+        };
+        let mut file = match from_fd(fd) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut text = String::new();
+        use io::Read;
+        file.read_to_string(&mut text)?;
+        Ok(Some(text))
+    }
+
+    /// Atomic anchored write: the exclusively-created temp file and the
+    /// `renameat` target live in the same pinned directory — a planted
+    /// symlink at either name is never followed, and a replaced ancestor
+    /// cannot move the write outside `root`. A replacement keeps the
+    /// file's own mode and never widens it; a fresh file is owner-only.
+    /// The mode is fixed before any bytes are written and a restriction
+    /// failure propagates rather than writing a permissive file.
+    pub(super) fn write_beneath(root: &Path, relative: &Path, content: &str) -> io::Result<()> {
+        let (parent, name) = split(relative)?;
+        let dir = open_beneath(root, &parent, true)?;
+        let dirfd = dir.as_raw_fd();
+        // The target's own current mode — read through the same no-follow
+        // fd so a swapped-in symlink cannot widen what we preserve.
+        #[cfg(unix)]
+        let mode = {
+            let fd = unsafe {
+                openat(
+                    dirfd,
+                    name.as_ptr(),
+                    oflags::RDONLY | oflags::NOFOLLOW | oflags::CLOEXEC,
+                    0,
+                )
+            };
+            match from_fd(fd) {
+                Ok(file) => file
+                    .metadata()
+                    .map(|meta| {
+                        use std::os::unix::fs::PermissionsExt;
+                        meta.permissions().mode() & 0o777
+                    })
+                    .unwrap_or(0o600)
+                    .min(0o600),
+                Err(_) => 0o600,
+            }
+        };
+        let leaf = name.to_string_lossy();
+        for n in 0..64u32 {
+            let tmp_name = c_name(std::ffi::OsStr::new(&format!(
+                ".{leaf}.ahe-tmp-{}-{n}",
+                std::process::id()
+            )))?;
+            let fd = unsafe {
+                openat(
+                    dirfd,
+                    tmp_name.as_ptr(),
+                    oflags::WRONLY | oflags::CREAT | oflags::EXCL | oflags::CLOEXEC,
+                    0o600,
+                )
+            };
+            match from_fd(fd) {
+                Ok(mut file) => {
+                    let outcome = (|| -> io::Result<()> {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            file.set_permissions(fs::Permissions::from_mode(mode))?;
+                        }
+                        file.write_all(content.as_bytes())?;
+                        let renamed =
+                            unsafe { renameat(dirfd, tmp_name.as_ptr(), dirfd, name.as_ptr()) };
+                        if renamed != 0 {
+                            return Err(last());
+                        }
+                        Ok(())
+                    })();
+                    if outcome.is_err() {
+                        unsafe {
+                            unlinkat(dirfd, tmp_name.as_ptr(), 0);
+                        }
+                    }
+                    return outcome;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free confined temp name",
+        ))
+    }
+
+    /// `unlinkat` beneath `root` — a rollback remove anchored to the same
+    /// pinned directory the write used.
+    pub(super) fn remove_beneath(root: &Path, relative: &Path) -> io::Result<()> {
+        let (parent, name) = split(relative)?;
+        let dir = open_beneath(root, &parent, false)?;
+        if unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(last());
+        }
+        Ok(())
+    }
+}
+
+/// Entry names of the directory at `relative` beneath `root`. On unix the
+/// listing runs on the anchored directory handle itself (`fdopendir`);
+/// elsewhere it falls back to the confined path — the best the platform
+/// offers for enumeration, and every caller still resolves each name
+/// through the anchored operations below.
+pub(crate) fn list_confined(root: &Path, relative: &Path) -> io::Result<Vec<String>> {
+    #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+    {
+        return anchored::list_beneath(root, relative);
+    }
+    #[allow(unreachable_code)]
+    Ok(fs::read_dir(confined_path(root, relative)?)?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .collect())
+}
+
+/// `fstat` under confinement — the metadata of the inode the confined
+/// chain resolved. A symlinked leaf is refused (the anchored open is
+/// no-follow; the fallback checks type explicitly).
+pub(crate) fn metadata_confined(root: &Path, relative: &Path) -> io::Result<fs::Metadata> {
+    #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+    {
+        return anchored::metadata_beneath(root, relative);
+    }
+    #[allow(unreachable_code)]
+    let meta = fs::symlink_metadata(confined_path(root, relative)?)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("confined path {} is a symlink", relative.display()),
+        ));
+    }
+    Ok(meta)
+}
+
+/// `read_existing` under confinement — same `NotFound` → `None` contract.
+pub(crate) fn read_confined(root: &Path, relative: &Path) -> io::Result<Option<String>> {
+    #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+    {
+        return anchored::read_beneath(root, relative);
+    }
+    #[allow(unreachable_code)]
+    read_existing(&confined_path(root, relative)?)
+}
+
+pub(crate) fn read_existing(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Atomic write under confinement. On unix the whole operation is
+/// fd-anchored (see [`anchored`]); elsewhere the path check precedes a
+/// exclusively-created temp + rename in the same directory — the best
+/// primitive the platform offers.
+pub(crate) fn write_confined(root: &Path, relative: &Path, content: &str) -> io::Result<()> {
+    #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+    {
+        anchored::write_beneath(root, relative, content)
+    }
+    #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+    {
+        let name = relative.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "artifact path has no file name",
+            )
+        })?;
+        let parent = ensure_dir_confined_path(root, relative.parent().unwrap_or(Path::new("")))?;
+        // A symlinked target is refused rather than atomically replaced:
+        // the engine only ever writes files it can reason about under the
+        // root.
+        let target = confined_path(root, relative)?;
+        // A replacement keeps the file's own mode — a restrictive host
+        // settings file is never widened; a fresh file (ledger records,
+        // new hooks) is owner-only rather than umask-default.
+        #[cfg(unix)]
+        let mode = fs::metadata(&target)
+            .map(|m| {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o777
+            })
+            .unwrap_or(0o600);
+        for n in 0..64u32 {
+            let tmp = parent.join(format!(
+                ".{}.ahe-tmp-{}-{n}",
+                name.to_string_lossy(),
+                std::process::id()
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(mut file) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(fs::Permissions::from_mode(mode))?;
+                    }
+                    use std::io::Write as _;
+                    let result = file
+                        .write_all(content.as_bytes())
+                        .and_then(|()| fs::rename(&tmp, &target));
+                    if result.is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                    return result;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free confined temp name",
+        ))
+    }
+}
+
 /// Create every missing directory component of `relative` under `root`
-/// with no-follow handling, returning the resolved directory.
-fn ensure_dir_confined(root: &Path, relative: &Path) -> io::Result<PathBuf> {
+/// with no-follow handling, returning the resolved directory path. Path-
+/// based fallback for platforms without `openat` primitives.
+#[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+fn ensure_dir_confined_path(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     let mut resolved = root.to_path_buf();
     for component in relative.components() {
         let std::path::Component::Normal(name) = component else {
@@ -326,9 +862,6 @@ fn ensure_dir_confined(root: &Path, relative: &Path) -> io::Result<PathBuf> {
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // Owner-only by default: directories the engine creates —
-                // the ledger store above all — must not expose host
-                // configuration or rollback data to other local users.
                 #[cfg(unix)]
                 let created = {
                     use std::os::unix::fs::DirBuilderExt;
@@ -338,8 +871,6 @@ fn ensure_dir_confined(root: &Path, relative: &Path) -> io::Result<PathBuf> {
                 let created = fs::create_dir(&resolved);
                 match created {
                     Ok(()) => {}
-                    // Lost the race to a real directory — fine; to a
-                    // planted symlink — refuse.
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                         let meta = fs::symlink_metadata(&resolved)?;
                         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -361,84 +892,15 @@ fn ensure_dir_confined(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-/// `read_existing` under confinement — same `NotFound` → `None` contract.
-pub(crate) fn read_confined(root: &Path, relative: &Path) -> io::Result<Option<String>> {
-    read_existing(&confined_path(root, relative)?)
-}
-
-pub(crate) fn read_existing(path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// Atomic write under confinement: missing parent directories are created
-/// component-wise without following links, the temp file is exclusively
-/// created (a planted file or symlink at the temp name is never written
-/// through), and the rename replaces `relative` atomically.
-pub(crate) fn write_confined(root: &Path, relative: &Path, content: &str) -> io::Result<()> {
-    let name = relative.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "artifact path has no file name",
-        )
-    })?;
-    let parent = ensure_dir_confined(root, relative.parent().unwrap_or(Path::new("")))?;
-    // A symlinked target is refused rather than atomically replaced: the
-    // engine only ever writes files it can reason about under the root.
-    let target = confined_path(root, relative)?;
-    // A replacement keeps the file's own mode — a restrictive host
-    // settings file is never widened; a fresh file (ledger records, new
-    // hooks) is owner-only rather than umask-default.
-    #[cfg(unix)]
-    let mode = fs::metadata(&target)
-        .map(|m| {
-            use std::os::unix::fs::PermissionsExt;
-            m.permissions().mode() & 0o777
-        })
-        .unwrap_or(0o600);
-    for n in 0..64u32 {
-        let tmp = parent.join(format!(
-            ".{}.ahe-tmp-{}-{n}",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(mut file) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = file.set_permissions(fs::Permissions::from_mode(mode));
-                }
-                use std::io::Write as _;
-                let result = file
-                    .write_all(content.as_bytes())
-                    .and_then(|()| fs::rename(&tmp, &target));
-                if result.is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
-                return result;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "no free confined temp name",
-    ))
-}
-
 /// `fs::remove_file` under the same confinement — a component swapped for
-/// a symlink between apply and rollback refuses instead of deleting a file
-/// outside `root`.
+/// a symlink between apply and rollback refuses instead of deleting a
+/// file outside `root`.
 pub(crate) fn remove_confined(root: &Path, relative: &Path) -> io::Result<()> {
+    #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+    {
+        return anchored::remove_beneath(root, relative);
+    }
+    #[allow(unreachable_code)]
     fs::remove_file(confined_path(root, relative)?)
 }
 

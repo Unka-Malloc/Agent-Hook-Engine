@@ -45,6 +45,39 @@ fn used_kinds(r: &Response) -> Vec<ActionKind> {
     kinds
 }
 
+/// Where a `rewrite` patch lands in the tool call the host will actually
+/// run, for the surfaces whose contract establishes one: the payload field
+/// the emitted patch shallow-merges into. Every supported rewrite channel
+/// today (`updatedInput`, `overwrite`) is documented as a merge into the
+/// call's `tool_input`; this function is the single place that contract is
+/// recorded, so a caller re-checking the effective input reads the host
+/// contract instead of guessing a field. `None` means no established
+/// rewrite channel for this surface and event — `emit` would refuse the
+/// patch anyway, and a caller must not pretend an effective input exists.
+pub fn rewrite_target(harness: &str, ev: HookEvent) -> Option<&'static str> {
+    let caps = caps::capabilities(harness)?;
+    // Only a Supported channel has contract-defined semantics; Partial
+    // folds the patch to context and Unknown/Unsupported refuse to emit.
+    match caps
+        .actions
+        .iter()
+        .find(|(kind, _)| kind == &ActionKind::RewriteInput)
+        .map(|(_, s)| *s)
+    {
+        Some(Support::Supported) => {}
+        _ => return None,
+    }
+    match caps.family {
+        // antigravity wires `overwrite` on PreToolUse only — a documented
+        // shallow merge into the call's input.
+        "antigravity" => (ev == HookEvent::PreToolUse).then_some("tool_input"),
+        // The generic dialect emits `hookSpecificOutput.updatedInput`,
+        // the host's documented tool-input merge on tool-shaped events.
+        _ => matches!(ev, HookEvent::PreToolUse | HookEvent::PermissionRequest)
+            .then_some("tool_input"),
+    }
+}
+
 /// `↓_a(rsp)` — Err on unsupported *or* unknown kinds (Theorem 4: nothing
 /// reaches the wire that the matrix can't stand behind). `Partial` kinds get
 /// their recorded indirection applied.

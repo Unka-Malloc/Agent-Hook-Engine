@@ -627,18 +627,27 @@ fn observer_timeout_ms(hook: &HookDecl) -> String {
 /// `spawn` waits asynchronously so the host's event loop is never blocked;
 /// stdout is discarded (`'ignore'`) because an unconsumed stream must never
 /// kill an observer for output volume alone; stderr is kept as a bounded
-/// excerpt for the failure diagnostic; the declared bound kills the child;
-/// and the promise resolves only after the run finished so observers on one
-/// event still await in order. Observers never veto — a failed run reports
-/// the event, command, reason and stderr excerpt to the host log
-/// (`console.error`, the extension host's diagnostic channel) once.
+/// excerpt for the failure diagnostic; and the promise resolves only after
+/// the run finished so observers on one event still await in order.
+/// Observers never veto — a failed run reports the event, command, reason
+/// and stderr excerpt to the host log (`console.error`, the extension
+/// host's diagnostic channel) once.
 ///
 /// The serialized event reaches the child on stdin, normalized by
 /// [`a4aaPayload`]: whichever spelling the host uses for its session id
 /// becomes `session_id`, so an `ahe fire` shim (or any session-aware
 /// observer) sees distinct sessions instead of one shared "default"
 /// state and guard namespace.
-const OBSERVER_RUNNER: &str = "const a4aaPayload = (input) => {\n  const payload = (input && typeof input === 'object') ? { ...input } : {};\n  const props = (payload.properties && typeof payload.properties === 'object') ? payload.properties : {};\n  const session = payload.session_id ?? payload.sessionID ?? payload.sessionId\n    ?? props.session_id ?? props.sessionID ?? props.sessionId;\n  if (session != null && payload.session_id == null) payload.session_id = session;\n  return payload;\n};\nconst a4aaObserve = (command, timeoutMs, event, input) =>\n  new Promise((resolve) => {\n    const child = spawn(command, { shell: true, stdio: ['pipe', 'ignore', 'pipe'] });\n    let stderr = '';\n    child.stderr.on('data', (chunk) => { if (stderr.length < 8192) stderr += chunk; });\n    const timer = timeoutMs == null ? null : setTimeout(() => child.kill('SIGTERM'), timeoutMs);\n    let reported = false;\n    const fail = (reason) => {\n      if (reported) return;\n      reported = true;\n      console.error('[a4aa] observer hook failed', { event, command, reason, stderr });\n    };\n    child.stdin.on('error', () => {});\n    child.stdin.end(JSON.stringify(a4aaPayload(input)));\n    child.once('error', (error) => {\n      if (timer) clearTimeout(timer);\n      fail(`spawn: ${String(error)}`);\n      resolve();\n    });\n    child.once('close', (code, signal) => {\n      if (timer) clearTimeout(timer);\n      if (signal || code !== 0) fail(signal ? `killed by ${signal}` : `exit ${code}`);\n      resolve();\n    });\n  });\n";
+///
+/// An explicit bound owns the whole process tree: `detached` puts the
+/// shell in its own process group and the timer group-kills it, so a
+/// descendant that ignored SIGTERM or outlived the shell cannot keep
+/// consuming resources after the deadline. The promise settles on `exit`
+/// rather than `close` — a pipe-holding grandchild must not pin the
+/// awaiting host event — and the diagnostic pipe is released on settle so
+/// nothing keeps the event loop alive. An observer declared without a
+/// bound runs unbounded exactly as before.
+const OBSERVER_RUNNER: &str = "const a4aaPayload = (input) => {\n  const payload = (input && typeof input === 'object') ? { ...input } : {};\n  const props = (payload.properties && typeof payload.properties === 'object') ? payload.properties : {};\n  const session = payload.session_id ?? payload.sessionID ?? payload.sessionId\n    ?? props.session_id ?? props.sessionID ?? props.sessionId;\n  if (session != null && payload.session_id == null) payload.session_id = session;\n  return payload;\n};\nconst a4aaObserve = (command, timeoutMs, event, input) =>\n  new Promise((resolve) => {\n    const child = spawn(command, { shell: true, detached: true, stdio: ['pipe', 'ignore', 'pipe'] });\n    let stderr = '';\n    child.stderr.on('data', (chunk) => { if (stderr.length < 8192) stderr += chunk; });\n    const releasePipe = () => { try { child.stderr.destroy(); } catch {} };\n    const timer = timeoutMs == null ? null : setTimeout(() => {\n      try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }\n      releasePipe();\n    }, timeoutMs);\n    let reported = false;\n    const fail = (reason) => {\n      if (reported) return;\n      reported = true;\n      console.error('[a4aa] observer hook failed', { event, command, reason, stderr });\n    };\n    child.stdin.on('error', () => {});\n    child.stdin.end(JSON.stringify(a4aaPayload(input)));\n    child.once('error', (error) => {\n      if (timer) clearTimeout(timer);\n      releasePipe();\n      fail(`spawn: ${String(error)}`);\n      resolve();\n    });\n    child.once('exit', (code, signal) => {\n      if (timer) clearTimeout(timer);\n      releasePipe();\n      if (signal || code !== 0) fail(signal ? `killed by ${signal}` : `exit ${code}`);\n      resolve();\n    });\n  });\n";
 
 /// Pi extension body: one `pi.on` observer per admitted hook, each awaiting
 /// [`OBSERVER_RUNNER`].

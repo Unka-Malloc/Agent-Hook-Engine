@@ -42,7 +42,7 @@
 //! escape the permitted region.
 
 use ahe::check::check_program;
-use ahe::emit::emit;
+use ahe::emit::{emit, rewrite_target};
 use ahe::eval::{run_program_with_deadline, session_key, Decision, Response, State};
 use ahe::lifecycle::Spec;
 use ahe::model::Program;
@@ -163,12 +163,17 @@ fn private_temp(path: &Path, text: &str) -> std::io::Result<PathBuf> {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     // Owner-only by default; retain an even more
-                    // restrictive mode the destination already has.
+                    // restrictive mode the destination already has. The
+                    // restriction is part of the write — a verdict the
+                    // engine could not make private is never written.
                     let mode = std::fs::metadata(path)
                         .map(|m| m.permissions().mode() & 0o777)
                         .unwrap_or(0o600)
                         .min(0o600);
-                    let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+                    if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(mode)) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
                 }
                 use std::io::Write as _;
                 if let Err(e) = f.write_all(text.as_bytes()) {
@@ -424,31 +429,61 @@ fn main() {
     // A program rewrite changes the input the host will actually run, so
     // the mounted scopes are re-evaluated against the effective payload —
     // otherwise a rewrite could carry the invocation outside the mounted
-    // restrictions after the original request passed them.
+    // restrictions after the original request passed them. The effective
+    // input comes from the selected host contract ([`emit::rewrite_target`]),
+    // not from an assumed field: where the contract establishes no rewrite
+    // channel, or the input it patches is not a mergeable object, the
+    // rewrite is refused rather than authorized against the wrong payload.
     let rsp = match &scopes {
         Some(scope) => {
             let rsp = rsp.merge(scope.evaluate(&payload, &state));
             if rsp.patch.is_empty() {
                 rsp
             } else {
-                let mut effective = payload.clone();
-                if let Some(input) = effective
-                    .as_object_mut()
-                    .map(|o| {
-                        o.entry(String::from("tool_input"))
-                            .or_insert(Value::Object(Map::new()))
-                    })
-                    .and_then(Value::as_object_mut)
-                {
+                let effective = rewrite_target(&harness, event).and_then(|field| {
+                    let mut effective = payload.clone();
+                    let input = match effective.as_object_mut()?.get_mut(field) {
+                        Some(value) => value.as_object_mut()?,
+                        // The call carried no input yet — the host's merge
+                        // turns the patch itself into it.
+                        None => {
+                            effective
+                                .as_object_mut()?
+                                .insert(field.to_owned(), Value::Object(Map::new()));
+                            effective.as_object_mut()?.get_mut(field)?.as_object_mut()?
+                        }
+                    };
                     for (k, v) in &rsp.patch {
                         input.insert(k.clone(), v.clone());
                     }
+                    Some(effective)
+                });
+                match effective {
+                    Some(effective) => rsp.merge(scope.evaluate(&effective, &state)),
+                    None => {
+                        let mut rsp = rsp;
+                        rsp.violations.push(format!(
+                            "rewrite has no established effective input on {harness} {event:?} — refusing to deliver it"
+                        ));
+                        rsp.patch.clear();
+                        rsp
+                    }
                 }
-                rsp.merge(scope.evaluate(&effective, &state))
             }
         }
         None => rsp,
     };
+
+    // An evaluation that reported a violation did not run as configured —
+    // a helper failed, a matcher could not decide, a step faulted, a scope
+    // dimension could not be established, a rewrite could not be checked
+    // against its effective input. Under --fail-closed the host denies
+    // nonzero invocations, so a veto that silently vanished is a denial,
+    // and it lands before any state commit, journal write, spawn or
+    // contract reaches the wire.
+    if fail_closed && !rsp.violations.is_empty() {
+        deny(&deny_ctx, "guard evaluation failed", rsp.violations.clone());
+    }
 
     // Emit first: if the host cannot express the response, nothing commits —
     // no checkpoints consumed, no journal lines, no spawns. Refusal is

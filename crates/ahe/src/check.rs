@@ -325,9 +325,14 @@ fn check_steps(steps: &[Step], event: HookEvent, cx: &Compiled<'_>, errs: &mut V
 /// An empty result means the program is well-typed (premise of Theorem 2).
 pub fn check_program(p: &Compiled<'_>) -> Vec<CheckError> {
     let mut errs = Vec::new();
-    for h in &p.program().handlers {
+    for (index, h) in p.program().handlers.iter().enumerate() {
         if h.matcher.is_some() && !TOOL_EVENTS.contains(&h.on) {
             errs.push(CheckError::MatcherOnNonTool(h.on));
+        }
+        // A matcher that cannot compile disables its handler silently at
+        // runtime — a veto would vanish while the program still "passes".
+        if let Some(Err(_)) = p.matcher(index) {
+            errs.push(CheckError::BadRegex(h.matcher.clone().unwrap_or_default()));
         }
         check_steps(&h.steps, h.on, p, &mut errs);
     }
@@ -349,6 +354,17 @@ mod tests {
                 steps,
             }],
         }
+    }
+
+    #[test]
+    fn an_invalid_matcher_is_rejected_statically() {
+        // A matcher that cannot compile would silently disable its handler
+        // at runtime — the checker must flag it like any other bad regex.
+        let errs = check_program(&program(HookEvent::PreToolUse, vec![], Some("(")).compile());
+        assert!(
+            errs.iter().any(|e| matches!(e, CheckError::BadRegex(_))),
+            "an uncompilable matcher must fail the check: {errs:?}"
+        );
     }
 
     #[test]

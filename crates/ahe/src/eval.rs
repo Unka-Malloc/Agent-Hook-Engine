@@ -64,10 +64,26 @@ pub fn session_key(p: &Value) -> String {
     .unwrap_or_else(|| "default".into())
 }
 
+/// FNV-1a over 128 bits — the digest that keeps a bounded encoded name
+/// unique for an identifier too long to carry in one filename component.
+/// The full encoded form rides along, so the digest only narrows the
+/// lookup rather than deciding identity on its own.
+pub(crate) fn fnv1a_128(bytes: &[u8]) -> u128 {
+    let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for &b in bytes {
+        h ^= u128::from(b);
+        h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    h
+}
+
 /// Encode an untrusted identifier (session id, guard key) into a filename
 /// component. Every byte outside `[A-Za-z0-9._-]` becomes `%XX`; the mapping
 /// is injective, so two distinct ids can never collide on one state file and
-/// no id can spell `../`, a path separator, or an empty name.
+/// no id can spell `../`, a path separator, or an empty name. An encoded id
+/// that would overflow one filename component takes a bounded spelling —
+/// head plus a digest of the whole encoded id — so a session id of any
+/// length still lands inside the state directory on one file.
 pub(crate) fn encode_component(id: &str) -> String {
     let mut out = String::with_capacity(id.len());
     for &b in id.as_bytes() {
@@ -78,10 +94,18 @@ pub(crate) fn encode_component(id: &str) -> String {
         }
     }
     if out.is_empty() {
-        "default".to_owned()
-    } else {
-        out
+        return "default".to_owned();
     }
+    const MAX_COMPONENT: usize = 200;
+    if out.len() <= MAX_COMPONENT {
+        return out;
+    }
+    // Bound the component while keeping it distinguishable: the length
+    // and a 128-bit digest of the complete encoded form stand behind a
+    // readable head. Splitting mid-`%XX` is harmless — the head is
+    // commentary; uniqueness comes from the recorded digest.
+    let head = &out[..MAX_COMPONENT - 48];
+    format!("{head}-k{}-{:032x}", out.len(), fnv1a_128(out.as_bytes()))
 }
 
 impl State {
@@ -142,13 +166,22 @@ impl State {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+                        // The restriction is part of the write: a checkpoint
+                        // that could not be made private is never payload
+                        // for the rename below.
+                        if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(mode)) {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(e);
+                        }
                     }
-                    if let Err(e) = f.write_all(body.as_bytes()) {
+                    let result = f
+                        .write_all(body.as_bytes())
+                        .and_then(|()| std::fs::rename(&tmp, State::path_in(dir, session)));
+                    if let Err(e) = result {
                         let _ = std::fs::remove_file(&tmp);
                         return Err(e);
                     }
-                    return std::fs::rename(tmp, State::path_in(dir, session));
+                    return Ok(());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -1598,6 +1631,20 @@ mod tests {
             run_program(&p.compile(), HookEvent::Stop, &json!({}), &mut s)
         };
         assert_eq!(run(), run()); // Theorem 3
+    }
+
+    #[test]
+    fn long_identifiers_still_encode_to_one_bounded_component() {
+        // A session id or guard key longer than a filename component must
+        // still land inside the state directory — bounded, distinct, and
+        // free of separators either way.
+        let long = "s".repeat(5000);
+        let enc = encode_component(&long);
+        assert!(enc.len() <= 200);
+        assert!(!enc.contains(['/', '\\']));
+        assert_ne!(enc, encode_component(&format!("{long}x")));
+        // Short ids keep their plain injective spelling.
+        assert_eq!(encode_component("plain-id_1"), "plain-id_1");
     }
 
     #[test]

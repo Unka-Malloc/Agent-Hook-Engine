@@ -643,18 +643,12 @@ enum GuardClaim {
     Guarded,
 }
 
-/// FNV-1a over 128 bits — the slot digest for a guard key too long to
-/// carry in a filename. The token still records the complete typed key,
-/// so the digest only ever narrows the lookup; a collision chains onto
-/// an indexed sibling instead of merging two caller-chosen dimensions.
-fn fnv1a_128(bytes: &[u8]) -> u128 {
-    let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    for &b in bytes {
-        h ^= u128::from(b);
-        h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
-    }
-    h
-}
+/// The slot digest for a guard key too long to carry in a filename —
+/// FNV-1a over 128 bits, shared with the session-name encoder in
+/// [`eval`]. The token still records the complete typed key, so the
+/// digest only ever narrows the lookup; a collision chains onto an
+/// indexed sibling instead of merging two caller-chosen dimensions.
+use eval::fnv1a_128;
 
 /// Claim the guard for this delivery. `Guarded` means the delivery is
 /// fenced — the token already stands for this key or the bound is spent.
@@ -1124,6 +1118,31 @@ fn bound_contract(intent: HookIntent, contract: &mut Value) {
     }
 }
 
+/// Whether a produced contract actually establishes a decision for the
+/// host — the enforcement vocabulary every surface the engine lowers
+/// speaks: a top-level `decision` or `continue`, antigravity's
+/// `terminationBehavior`, or the claude dialect's
+/// `hookSpecificOutput.permissionDecision`. A helper that exited
+/// successfully but answered `{}`, a bare context block, or a decision
+/// member with a non-scalar value cannot establish one — an applicable
+/// enforcement binding then owes the host a denial, not an abstention.
+fn establishes_decision(contract: &Value) -> bool {
+    let Some(map) = contract.as_object() else {
+        return false;
+    };
+    for key in ["decision", "terminationBehavior"] {
+        if map.get(key).is_some_and(Value::is_string) {
+            return true;
+        }
+    }
+    if map.get("continue").is_some_and(Value::is_boolean) {
+        return true;
+    }
+    map.get("hookSpecificOutput")
+        .and_then(Value::as_object)
+        .is_some_and(|hso| hso.get("permissionDecision").is_some_and(Value::is_string))
+}
+
 /// The harness-native denial for an enforcement binding that could not
 /// produce a valid decision — an applicable Enforce hook can no longer
 /// abstain by default. Where the surface cannot spell a denial the
@@ -1231,8 +1250,9 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
     match (intent_of(&spec.binding), dispatch) {
         // An enforcement binding that could not produce a valid decision
         // delivers the host's denial — abstaining would let the action
-        // proceed unguarded.
-        (HookIntent::Enforce, Dispatch::Confirmed) => {}
+        // proceed unguarded. A confirmed dispatch still has to establish
+        // a decision: an empty or decisionless contract abstains too.
+        (HookIntent::Enforce, Dispatch::Confirmed) if establishes_decision(&contract) => {}
         (HookIntent::Enforce, _) => contract = deny_contract(spec, &mut diagnostics),
         // An observation or rewrite binding speaks only its own channel,
         // whatever the helper printed.
@@ -1879,6 +1899,33 @@ mod tests {
         let outcome = fire(&spec, &json!({}), "s1", None);
         assert_eq!(outcome.contract["decision"], "block");
         assert!(!outcome.fired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_enforcement_binding_denies_an_abstaining_contract() {
+        // The helper ran cleanly and answered `{}` — a valid dispatch that
+        // still establishes no decision. An applicable enforcement hook
+        // must not abstain: the contract is the host's own denial.
+        let dir = std::env::temp_dir().join(format!("ahe-enforce-abst-{}", std::process::id()));
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                intent: Some(HookIntent::Enforce),
+                ..binding(
+                    "gate",
+                    HookEvent::PreToolUse,
+                    Reaction::Command {
+                        command: "printf '%s' '{}'".to_owned(),
+                    },
+                )
+            },
+        };
+        let outcome = fire(&spec, &json!({}), "s1", None);
+        assert_eq!(outcome.contract["decision"], "block");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

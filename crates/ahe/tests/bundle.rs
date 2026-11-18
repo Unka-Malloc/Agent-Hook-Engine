@@ -53,6 +53,19 @@ impl TempHome {
         fs::write(path, content).unwrap();
     }
 
+    /// A fixture the engine itself could have produced: ledger and pending
+    /// records are owner-only files, so a hand-written record must match
+    /// that custody for the provenance gate to reach its content checks.
+    fn write_engine(&self, relative: &str, content: &str) {
+        self.write(relative, content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(self.path.join(relative), fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+    }
+
     fn read(&self, relative: &str) -> String {
         fs::read_to_string(self.path.join(relative)).expect("read file")
     }
@@ -582,7 +595,7 @@ fn uninstall_refuses_a_ledger_filed_under_another_bundles_name() {
     // A record filed as `planted.json` claiming to be `victim`'s ledger:
     // identity mismatch means it is not this bundle's record — nothing
     // it describes is touched.
-    home.write(
+    home.write_engine(
         ".ahe/bundles/planted.json",
         &serde_json::json!({
             "schema": "ahe.bundle.v1",
@@ -607,7 +620,7 @@ fn uninstall_refuses_a_ledger_filed_under_another_bundles_name() {
 #[test]
 fn uninstall_refuses_a_ledger_aiming_outside_legitimate_destinations() {
     let home = TempHome::new("destinations");
-    home.write(
+    home.write_engine(
         ".ahe/bundles/neighbor.json",
         "{\"schema\":\"ahe.bundle.v1\",\"name\":\"neighbor\"}\n",
     );
@@ -631,7 +644,7 @@ fn uninstall_refuses_a_ledger_aiming_outside_legitimate_destinations() {
             "path": ".ahe/state.json", "mode": {"kind": "create"}, "fragment": "x\n"
         }]),
     ] {
-        home.write(
+        home.write_engine(
             ".ahe/bundles/planted.json",
             &serde_json::json!({
                 "schema": "ahe.bundle.v1",
@@ -687,7 +700,7 @@ fn uninstall_refuses_an_extra_record_the_manifest_never_declared() {
             "mode": {"kind": "create"},
             "fragment": "host owned\n"
         }));
-    home.write(".ahe/bundles/extras.json", &tampered.to_string());
+    home.write_engine(".ahe/bundles/extras.json", &tampered.to_string());
     let error = uninstall_bundle(home.path(), "extras").expect_err("untrusted");
     assert!(
         matches!(error, UninstallError::UntrustedLedger { .. }),
@@ -706,7 +719,7 @@ fn uninstall_refuses_an_extra_record_the_manifest_never_declared() {
             "mode": {"kind": "json-merge", "at": "hooks"},
             "fragment": "{}"
         }));
-    home.write(".ahe/bundles/extras.json", &tampered.to_string());
+    home.write_engine(".ahe/bundles/extras.json", &tampered.to_string());
     let error = uninstall_bundle(home.path(), "extras").expect_err("untrusted");
     assert!(
         matches!(error, UninstallError::UntrustedLedger { .. }),
@@ -715,7 +728,7 @@ fn uninstall_refuses_an_extra_record_the_manifest_never_declared() {
 
     // The untampered ledger still uninstalls its own contributions
     // end-to-end — the declared extra and the hook merge both come out.
-    home.write(".ahe/bundles/extras.json", &ledger.to_string());
+    home.write_engine(".ahe/bundles/extras.json", &ledger.to_string());
     let report = uninstall_bundle(home.path(), "extras").expect("uninstall");
     assert!(!home.exists("extra.txt"), "{report:?}");
     assert!(report.ledger_removed);
@@ -728,7 +741,7 @@ fn a_legacy_ledger_without_recorded_extras_keeps_the_old_boundary() {
     // `extras` field: its extra records keep the old scope-relative
     // allowance, still bounded by the recorded-bytes checks.
     home.write("scratch.txt", "installed bytes\n");
-    home.write(
+    home.write_engine(
         ".ahe/bundles/legacy.json",
         &serde_json::json!({
             "schema": "ahe.bundle.v1",
@@ -790,6 +803,41 @@ fn uninstall_keeps_host_entries_the_fragment_matched_but_never_added() {
     let contributions = &ledger["artifacts"][0]["contributions"];
     assert!(contributions["Stop"].is_array(), "{contributions}");
     assert!(contributions["PreToolUse"].is_null(), "{contributions}");
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert_eq!(
+        report.restored,
+        vec![home.path().join(".claude/settings.json")]
+    );
+    assert_eq!(home.read(".claude/settings.json"), original);
+}
+
+#[test]
+fn a_legacy_ledger_without_contributions_rebuilds_them_from_the_original() {
+    let home = TempHome::new("legacy-contributions");
+    // Ledgers written before `contributions` existed record only the
+    // original and the fragment — and a fragment that re-declares a host
+    // entry must still leave that entry in place on uninstall.
+    let original = "{\n  \"hooks\": {\n    \"Stop\": [\n      {\"hooks\": [{\"type\": \"command\", \"command\": \"host.sh\"}]}\n    ]\n  }\n}\n";
+    home.write(".claude/settings.json", original);
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![
+            hook(HookEvent::Stop, "host.sh"),
+            hook(HookEvent::Stop, "a.sh"),
+        ],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+
+    // Rewrite the record the way a pre-`contributions` install left it:
+    // original plus fragment, nothing more.
+    let mut ledger: serde_json::Value =
+        serde_json::from_str(&home.read(".ahe/bundles/a4aa-core.json")).unwrap();
+    for artifact in ledger["artifacts"].as_array_mut().unwrap() {
+        artifact.as_object_mut().unwrap().remove("contributions");
+    }
+    home.write_engine(".ahe/bundles/a4aa-core.json", &ledger.to_string());
+
     let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
     assert_eq!(
         report.restored,
@@ -880,6 +928,75 @@ fn a_pending_record_uninstalls_the_partial_install_it_records() {
     assert_eq!(report.removed.len(), 1);
     assert!(report.ledger_removed);
     assert!(!home.exists(".ahe"));
+}
+
+#[test]
+fn a_baseline_drift_before_apply_reregisters_the_pending_record() {
+    let home = TempHome::new("drift-reregister");
+    home.write(
+        ".claude/settings.json",
+        "{\n  \"hooks\": {\"Stop\": []}\n}\n",
+    );
+    // The bundle and the host both want the host.sh guard; the bundle also
+    // carries a.sh. Four whole-file targets ahead of the settings merge
+    // widen the register→apply window the drifter must hit.
+    let bundle = bundle(
+        "a4aa-core",
+        &["grok", "antigravity", "copilot", "cursor", "claude"],
+        vec![
+            hook(HookEvent::Stop, "host.sh"),
+            hook(HookEvent::Stop, "a.sh"),
+        ],
+    );
+    // The host edits the merge target in the window between the pending
+    // record's registration and the apply reaching it — the baseline the
+    // ledger just recorded is stale before a byte was written.
+    let settings = home.path().join(".claude/settings.json");
+    let pending = home.path().join(".ahe/pending/a4aa-core.json");
+    let drifter = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !pending.exists() && std::time::Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+        fs::write(
+            settings,
+            "{\n  \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"host.sh\"}]}]}\n}\n",
+        )
+        .unwrap();
+    });
+    install_bundle(home.path(), &bundle).expect("install");
+    drifter.join().unwrap();
+
+    // The drift must have forced a re-registration: the committed ledger's
+    // recorded original is the post-drift document, and the contribution
+    // claims only what the bundle actually added — not the host's guard.
+    let ledger: serde_json::Value =
+        serde_json::from_str(&home.read(".ahe/bundles/a4aa-core.json")).unwrap();
+    let artifact = ledger["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|artifact| artifact["path"] == ".claude/settings.json")
+        .expect("settings artifact");
+    assert!(
+        artifact["original"].as_str().unwrap().contains("host.sh"),
+        "ledger original predates the drift: {}",
+        artifact["original"]
+    );
+    assert!(
+        !serde_json::to_string(&artifact["contributions"])
+            .unwrap()
+            .contains("host.sh"),
+        "ledger claims the host's own guard: {}",
+        artifact["contributions"]
+    );
+
+    // Uninstall restores the re-registered baseline — the host edit that
+    // raced the install survives, only the bundle's own entry is cut.
+    uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    let after = home.read(".claude/settings.json");
+    assert!(after.contains("host.sh"), "{after}");
+    assert!(!after.contains("a.sh"), "{after}");
 }
 
 #[cfg(unix)]
