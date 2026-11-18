@@ -177,6 +177,25 @@ pub(crate) fn apply_plan_prepared(
     plan: &InstallationPlan,
     prepared: &[PreparedTarget],
 ) -> Result<ApplyReport, ApplyError> {
+    // The engine namespace holds lifecycle specs — sensitive stores under
+    // the owner-only policy: verified private (created owner-only, proven
+    // caller-owned, tightened) before a write touches it; a store that
+    // cannot be verified refuses the plan rather than staging sensitive
+    // files in a traversable or foreign directory. Only legitimate spec
+    // artifacts trigger the check — a target `target_path` would refuse
+    // (a forged `.ahe/bundles/…`) must leave the tree untouched.
+    if plan
+        .artifacts
+        .iter()
+        .any(|a| a.path.starts_with(crate::lifecycle::SPEC_DIR) && a.mode == WriteMode::Create)
+    {
+        crate::eval::private_dir(&root.join(ENGINE_NAMESPACE)).map_err(|source| {
+            ApplyError::Write {
+                path: root.join(ENGINE_NAMESPACE),
+                source,
+            }
+        })?;
+    }
     let mut report = ApplyReport::default();
     let mut applied: Vec<Applied> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -750,72 +769,78 @@ mod anchored {
 /// elsewhere it falls back to the confined path — the best the platform
 /// offers for enumeration, and every caller still resolves each name
 /// through the anchored operations below.
+/// Confinement is unavailable on platforms without descriptor-relative
+/// no-follow operations: a check-then-use walk can be raced by a
+/// concurrently writable install tree, so the operation refuses rather
+/// than pretending a checked path is still the one being used.
+#[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+fn confinement_unavailable(relative: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "confined installation I/O is unavailable on this platform — refusing {}",
+            relative.display()
+        ),
+    )
+}
+
 pub(crate) fn list_confined(root: &Path, relative: &Path) -> io::Result<Vec<String>> {
     #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
     {
-        return anchored::list_beneath(root, relative);
+        anchored::list_beneath(root, relative)
     }
-    #[allow(unreachable_code)]
-    Ok(fs::read_dir(confined_path(root, relative)?)?
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-        .collect())
+    #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+    {
+        Err(confinement_unavailable(relative))
+    }
 }
 
 /// `read_existing` under confinement — same `NotFound` → `None` contract.
 pub(crate) fn read_confined(root: &Path, relative: &Path) -> io::Result<Option<String>> {
     #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
     {
-        return anchored::read_beneath(root, relative);
+        anchored::read_beneath(root, relative)
     }
-    #[allow(unreachable_code)]
-    read_existing(&confined_path(root, relative)?)
+    #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+    {
+        Err(confinement_unavailable(relative))
+    }
 }
 
 /// `fstat` + `read` under confinement on one open handle where the
 /// platform offers it: the returned bytes provably belong to the inode
-/// the metadata describes. Elsewhere check and use remain separate —
-/// the best primitive the platform offers.
+/// the metadata describes.
 pub(crate) fn read_stat_confined(
     root: &Path,
     relative: &Path,
 ) -> io::Result<Option<(fs::Metadata, String)>> {
     #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
     {
-        return anchored::read_stat_beneath(root, relative);
+        anchored::read_stat_beneath(root, relative)
     }
-    #[allow(unreachable_code)]
-    let Some(text) = read_existing(&confined_path(root, relative)?)?
-    else {
-        return Ok(None);
-    };
-    let meta = fs::metadata(confined_path(root, relative)?)?;
-    Ok(Some((meta, text)))
+    #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+    {
+        Err(confinement_unavailable(relative))
+    }
 }
 
 /// `remove_dir` under confinement — the anchored `unlinkat(AT_REMOVEDIR)`
-/// on unix, the confined-path fallback elsewhere.
+/// where the platform offers it; a refusal elsewhere.
 pub(crate) fn remove_dir_confined(root: &Path, relative: &Path) -> io::Result<()> {
     #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
     {
-        return anchored::remove_dir_beneath(root, relative);
+        anchored::remove_dir_beneath(root, relative)
     }
-    #[allow(unreachable_code)]
-    fs::remove_dir(confined_path(root, relative)?)
-}
-
-pub(crate) fn read_existing(path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+    {
+        Err(confinement_unavailable(relative))
     }
 }
 
 /// Atomic write under confinement. On unix the whole operation is
-/// fd-anchored (see [`anchored`]); elsewhere the path check precedes a
-/// exclusively-created temp + rename in the same directory — the best
-/// primitive the platform offers.
+/// fd-anchored (see [`anchored`]); elsewhere confinement cannot be
+/// guaranteed against a concurrently writable tree, so the write is
+/// refused rather than racing a checked path to its use.
 pub(crate) fn write_confined(root: &Path, relative: &Path, content: &str) -> io::Result<()> {
     #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
     {
@@ -823,138 +848,23 @@ pub(crate) fn write_confined(root: &Path, relative: &Path, content: &str) -> io:
     }
     #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
     {
-        let name = relative.file_name().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "artifact path has no file name",
-            )
-        })?;
-        let parent = ensure_dir_confined_path(root, relative.parent().unwrap_or(Path::new("")))?;
-        // A symlinked target is refused rather than atomically replaced:
-        // the engine only ever writes files it can reason about under the
-        // root.
-        let target = confined_path(root, relative)?;
-        // A replacement keeps the file's own mode — a restrictive host
-        // settings file is never widened; a fresh file (ledger records,
-        // new hooks) is owner-only rather than umask-default.
-        #[cfg(unix)]
-        let mode = fs::metadata(&target)
-            .map(|m| {
-                use std::os::unix::fs::PermissionsExt;
-                m.permissions().mode() & 0o777
-            })
-            .unwrap_or(0o600);
-        for n in 0..64u32 {
-            let tmp = parent.join(format!(
-                ".{}.ahe-tmp-{}-{n}",
-                name.to_string_lossy(),
-                std::process::id()
-            ));
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                // Owner-only at creation — the staged file never has a
-                // permissive window before its final mode is fixed.
-                options.mode(0o600);
-            }
-            match options.open(&tmp) {
-                Ok(mut file) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        file.set_permissions(fs::Permissions::from_mode(mode))?;
-                    }
-                    use std::io::Write as _;
-                    let result = file
-                        .write_all(content.as_bytes())
-                        .and_then(|()| fs::rename(&tmp, &target));
-                    if result.is_err() {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                    return result;
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "no free confined temp name",
-        ))
+        Err(confinement_unavailable(relative))
     }
-}
-
-/// Create every missing directory component of `relative` under `root`
-/// with no-follow handling, returning the resolved directory path. Path-
-/// based fallback for platforms without `openat` primitives.
-#[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
-fn ensure_dir_confined_path(root: &Path, relative: &Path) -> io::Result<PathBuf> {
-    let mut resolved = root.to_path_buf();
-    for component in relative.components() {
-        let std::path::Component::Normal(name) = component else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("confined path {} is not root-relative", relative.display()),
-            ));
-        };
-        resolved.push(name);
-        match fs::symlink_metadata(&resolved) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("confined path {} crosses a symlink", resolved.display()),
-                ));
-            }
-            Ok(meta) if meta.is_dir() => continue,
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    format!("{} exists and is not a directory", resolved.display()),
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                #[cfg(unix)]
-                let created = {
-                    use std::os::unix::fs::DirBuilderExt;
-                    fs::DirBuilder::new().mode(0o700).create(&resolved)
-                };
-                #[cfg(not(unix))]
-                let created = fs::create_dir(&resolved);
-                match created {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        let meta = fs::symlink_metadata(&resolved)?;
-                        if meta.file_type().is_symlink() || !meta.is_dir() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!(
-                                    "confined path {} crosses a non-directory",
-                                    resolved.display()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(resolved)
 }
 
 /// `fs::remove_file` under the same confinement — a component swapped for
 /// a symlink between apply and rollback refuses instead of deleting a
-/// file outside `root`.
+/// file outside `root`; on platforms without anchored operations the
+/// removal itself refuses.
 pub(crate) fn remove_confined(root: &Path, relative: &Path) -> io::Result<()> {
     #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
     {
-        return anchored::remove_beneath(root, relative);
+        anchored::remove_beneath(root, relative)
     }
-    #[allow(unreachable_code)]
-    fs::remove_file(confined_path(root, relative)?)
+    #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+    {
+        Err(confinement_unavailable(relative))
+    }
 }
 
 fn desired_content(

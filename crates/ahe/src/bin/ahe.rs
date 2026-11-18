@@ -197,10 +197,52 @@ fn private_temp(path: &Path, text: &str) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// The staged verdict's directory entry must not be controllable by
+/// another local user: the parent is either owned by the caller or a
+/// sticky shared directory like `/tmp`, where only the owner can remove
+/// or rename the entry. A foreign-owned writable directory is refused —
+/// the verdict file is owner-only, but the directory entry around the
+/// atomic rename is the custody boundary.
+fn private_staging_dir(path: &Path) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // `metadata` follows links on purpose: macOS resolves `/var` through
+    // `/private/var`, and a deliberately symlinked parent is the caller's
+    // choice — what matters is the resolved directory's ownership.
+    let meta = std::fs::metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("verdict parent {} is not a directory", dir.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: geteuid has no failure mode.
+        if meta.uid() != unsafe { geteuid() } && meta.permissions().mode() & 0o1000 == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "verdict staging directory {} is neither caller-owned nor a sticky shared directory",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Write the verdict atomically so a caller never observes a torn document.
 fn write_verdict(path: &str, verdict: &Verdict) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(verdict).map_err(std::io::Error::other)?;
     let path = Path::new(path);
+    private_staging_dir(path)?;
     let tmp = private_temp(path, &text)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);

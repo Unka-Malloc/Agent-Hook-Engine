@@ -154,31 +154,6 @@ pub(crate) fn encode_component(id: &str) -> String {
     )
 }
 
-/// The pre-canonical filename spelling: `[A-Za-z0-9._-]` passed through,
-/// `%XX` for the rest, `-k<len>-<digest>` truncation past 200 bytes.
-/// State files written by an engine before the canonical namespace still
-/// load under their old names — a read-only fallback so upgrading does not
-/// strand a session's counters and fences.
-fn legacy_encode_component(id: &str) -> String {
-    let mut out = String::with_capacity(id.len());
-    for &b in id.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    if out.is_empty() {
-        return "default".to_owned();
-    }
-    const MAX_COMPONENT: usize = 200;
-    if out.len() <= MAX_COMPONENT {
-        return out;
-    }
-    let head = &out[..MAX_COMPONENT - 48];
-    format!("{head}-k{}-{:032x}", out.len(), fnv1a_128(out.as_bytes()))
-}
-
 impl State {
     /// `<dir>/.ahe-state/<encoded-session>.json` — session state lives in
     /// the engine's own namespace so housekeeping can prove a record is
@@ -191,27 +166,18 @@ impl State {
             .join(format!("{}.json", encode_component(session)))
     }
 
-    /// Where engines before the `.ahe-state` namespace persisted this
-    /// session — a legacy flat name under the old encoding.
-    fn legacy_path_in(dir: &std::path::Path, session: &str) -> std::path::PathBuf {
-        dir.join(format!("{}.json", legacy_encode_component(session)))
-    }
-
     /// Load the persisted session state; a missing or corrupt file starts
-    /// fresh — a torn read never aborts an event invocation. A state file
-    /// written before the `.ahe-state` namespace still loads from its
-    /// legacy flat path (read-only continuity; saves always land in the
-    /// namespace).
+    /// fresh — a torn read never aborts an event invocation. The legacy
+    /// flat layout (a pre-`.ahe-state` filename under a case-ambiguous
+    /// encoding) is never imported: on a case-insensitive filesystem two
+    /// distinct session ids can address the same legacy file, so an old
+    /// record cannot prove it belongs to this session — it would supply
+    /// checkpoints, counters and once-fences a foreign session earned.
+    /// Ambiguous snapshots are left untouched and canonical state starts
+    /// isolated.
     pub fn load(dir: &std::path::Path, session: &str) -> State {
         let path = State::path_in(dir, session);
-        let text = std::fs::read_to_string(&path).or_else(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                std::fs::read_to_string(State::legacy_path_in(dir, session))
-            } else {
-                Err(e)
-            }
-        });
-        let Ok(text) = text else {
+        let Ok(text) = std::fs::read_to_string(&path) else {
             return State::default();
         };
         serde_json::from_str::<State>(&text).unwrap_or_else(|e| {
@@ -414,78 +380,136 @@ impl Drop for StateLock {
     }
 }
 
-/// Claim an exclusive lock on `path`. On unix this is `flock`
-/// non-blocking over a bounded retry — the OS releases it with the
-/// process, so the lock's lifetime is the holder's lifetime, not a file's
-/// presence. Elsewhere the atomic `create_new` lockfile remains the
-/// fallback. `None` means the lock could not be held inside the budget;
-/// the caller must report rather than write unserialized.
-pub(crate) fn lock_file(path: &std::path::Path) -> Option<StateLock> {
-    let budget = Instant::now() + Duration::from_secs(5);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
-        extern "C" {
-            fn flock(fd: i32, operation: i32) -> i32;
+/// One non-blocking attempt's outcome — lock contention is a different
+/// fact than a real I/O failure, and the two must never be conflated: a
+/// busy entry is deferred to its next round, a failure is reported, and
+/// neither ever degrades to an unserialized write.
+pub(crate) enum LockAttempt {
+    Held(StateLock),
+    /// Another process holds the lock — a live holder finishes its
+    /// transaction normally, so the caller waits or defers, never
+    /// overrides.
+    Busy,
+    /// A real I/O failure opening or locking the file.
+    Failed,
+}
+
+#[cfg(unix)]
+fn flock_exclusive(fd: i32, nonblocking: bool) -> Result<bool, std::io::Error> {
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const EINTR: i32 = 4;
+    // EWOULDBLOCK: 35 on Darwin, 11 on Linux (== EAGAIN on both).
+    #[cfg(target_os = "macos")]
+    const EWOULDBLOCK: i32 = 35;
+    #[cfg(not(target_os = "macos"))]
+    const EWOULDBLOCK: i32 = 11;
+    let op = LOCK_EX | if nonblocking { LOCK_NB } else { 0 };
+    loop {
+        if unsafe { flock(fd, op) } == 0 {
+            return Ok(true);
         }
-        const LOCK_EX: i32 = 2;
-        const LOCK_NB: i32 = 4;
-        const EINTR: i32 = 4;
-        // EWOULDBLOCK: 35 on Darwin, 11 on Linux (== EAGAIN on both).
-        #[cfg(target_os = "macos")]
-        const EWOULDBLOCK: i32 = 35;
-        #[cfg(not(target_os = "macos"))]
-        const EWOULDBLOCK: i32 = 11;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)
-            .ok()?;
-        loop {
-            if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
-                return Some(StateLock(file));
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(EINTR) => continue,
+            Some(EWOULDBLOCK) if nonblocking => return Ok(false),
+            Some(code) => {
+                return Err(std::io::Error::from_raw_os_error(code));
             }
-            match std::io::Error::last_os_error().raw_os_error() {
-                Some(EWOULDBLOCK) => {
-                    if Instant::now() >= budget {
-                        return None;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Some(EINTR) => continue,
-                _ => return None,
-            }
+            None => return Err(std::io::Error::last_os_error()),
         }
     }
-    #[cfg(not(unix))]
+}
+
+/// One non-blocking attempt to hold an exclusive lock on `path` — the
+/// sweeper's dedicated probe. `Busy` means a live holder is
+/// mid-transaction: the entry is left for the next round, not waited on.
+#[cfg(unix)]
+fn try_lock_file(path: &std::path::Path) -> LockAttempt {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
     {
-        const STALE: Duration = Duration::from_secs(30);
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(_) => return Some(StateLock(path.to_path_buf())),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(path)
-                        .and_then(|m| m.modified())
-                        .map(|t| t.elapsed().map(|e| e > STALE).unwrap_or(false))
-                        .unwrap_or(false);
-                    if stale {
-                        let _ = std::fs::remove_file(path);
-                        continue;
-                    }
-                    if Instant::now() >= budget {
-                        return None;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
+        Err(_) => LockAttempt::Failed,
+        Ok(file) => match flock_exclusive(file.as_raw_fd(), true) {
+            Ok(true) => LockAttempt::Held(StateLock(file)),
+            Ok(false) => LockAttempt::Busy,
+            Err(_) => LockAttempt::Failed,
+        },
+    }
+}
+
+/// Claim an exclusive lock on `path` — the platform wait a foreground
+/// state transaction follows: `flock` blocking mode, which ends only when
+/// the holder releases or the host terminates the process — the real
+/// external cancellation contract, with no internal deadline that would
+/// silently skip a commit a normally-finishing holder would free.
+/// `None` is a genuine I/O failure, never mere contention, and the caller
+/// reports rather than writing unserialized.
+#[cfg(unix)]
+pub(crate) fn lock_file(path: &std::path::Path) -> Option<StateLock> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .ok()?;
+    match flock_exclusive(file.as_raw_fd(), false) {
+        Ok(true) => Some(StateLock(file)),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn stale_lockfile(path: &std::path::Path) -> bool {
+    const STALE: Duration = Duration::from_secs(30);
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|e| e > STALE).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn try_lock_file(path: &std::path::Path) -> LockAttempt {
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(_) => return LockAttempt::Held(StateLock(path.to_path_buf())),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A wedged lockfile is the fallback's only stale-lock
+                // signal — a file past the stale horizon is broken once
+                // here; a live holder's fresh file stays `Busy`.
+                if stale_lockfile(path) && std::fs::remove_file(path).is_ok() {
+                    continue;
                 }
-                Err(_) => return None,
+                return LockAttempt::Busy;
             }
+            Err(_) => return LockAttempt::Failed,
+        }
+    }
+    LockAttempt::Busy
+}
+
+#[cfg(not(unix))]
+pub(crate) fn lock_file(path: &std::path::Path) -> Option<StateLock> {
+    loop {
+        match try_lock_file(path) {
+            LockAttempt::Held(lock) => return Some(lock),
+            LockAttempt::Busy => std::thread::sleep(Duration::from_millis(10)),
+            LockAttempt::Failed => return None,
         }
     }
 }
@@ -504,6 +528,17 @@ pub(crate) fn lock_named(dir: &std::path::Path, name: &str) -> Option<StateLock>
     let lock_dir = dir.join(".ahe-lock");
     private_dir(&lock_dir).ok()?;
     lock_file(&lock_dir.join(name))
+}
+
+/// The sweeper's dedicated single non-blocking attempt on
+/// `<dir>/.ahe-lock/<name>` — housekeeping never queues behind a live
+/// session's transaction; a busy entry simply waits for the next round.
+pub(crate) fn try_lock_named(dir: &std::path::Path, name: &str) -> LockAttempt {
+    let lock_dir = dir.join(".ahe-lock");
+    match private_dir(&lock_dir) {
+        Ok(()) => try_lock_file(&lock_dir.join(name)),
+        Err(_) => LockAttempt::Failed,
+    }
 }
 
 /// Join order is significant: `Block` outranks `Forward`, which outranks
@@ -2397,6 +2432,29 @@ mod tests {
 
         // A no-change commit reports false and rewrites nothing.
         assert!(!State::commit_ops(&dir, session, &[]).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ambiguous_legacy_state_file_is_never_imported() {
+        // The pre-`.ahe-state` flat layout: `<dir>/<encoded>.json`. On a
+        // case-insensitive filesystem two distinct session ids can name
+        // the same file, and separate canonical locks cannot protect a
+        // cross-session import — the snapshot cannot prove it belongs to
+        // this session, so loading it would import foreign checkpoints,
+        // counters and once-fences. It stays on disk, unread.
+        let dir = std::env::temp_dir().join(format!("ahe-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join(format!("{}.json", encode_component("s1")));
+        std::fs::write(
+            &legacy,
+            r#"{"checkpoints":{"cp":7},"counters":{"once":1},"lists":{}}"#,
+        )
+        .unwrap();
+        let state = State::load(&dir, "s1");
+        assert!(state.checkpoints.is_empty(), "legacy checkpoint leaked");
+        assert!(state.counters.is_empty(), "legacy once-fence leaked");
+        assert!(legacy.exists(), "the ambiguous snapshot stays untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

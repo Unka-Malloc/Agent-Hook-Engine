@@ -214,6 +214,12 @@ pub fn validate(set: &str, bindings: &[Binding]) -> Vec<String> {
                     binding.name
                 ));
             }
+            Reaction::Rpc { endpoint, .. } if url_has_userinfo(endpoint) => {
+                issues.push(format!(
+                    "binding {:?} rpc endpoint carries userinfo — credentials never belong in a URL",
+                    binding.name
+                ));
+            }
             Reaction::Http { url, .. } if url.trim().is_empty() => {
                 issues.push(format!("binding {:?} has an empty url", binding.name));
             }
@@ -223,7 +229,25 @@ pub fn validate(set: &str, bindings: &[Binding]) -> Vec<String> {
                     binding.name
                 ));
             }
+            Reaction::Http { url, .. } if url_has_userinfo(url) => {
+                issues.push(format!(
+                    "binding {:?} http url carries userinfo — credentials never belong in a URL",
+                    binding.name
+                ));
+            }
             _ => {}
+        }
+        // An enforce intent is only installable when the reaction can
+        // produce a decision contract — prompt/http/rpc reactions have
+        // no decision channel, so such a binding would deny on every
+        // delivery or abstain where it could not; reject the combination.
+        if intent_of(binding) == HookIntent::Enforce
+            && !matches!(binding.reaction, Reaction::Command { .. })
+        {
+            issues.push(format!(
+                "binding {:?} declares an enforce intent on a reaction with no decision channel — only a command can veto",
+                binding.name
+            ));
         }
         if matches!(binding.guard, Guard::AtMost { n: 0 }) {
             issues.push(format!(
@@ -242,6 +266,19 @@ fn is_https(url: &str) -> bool {
     url.get(..8)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
         && url.len() > "https://".len()
+}
+
+/// Whether the URL's authority carries userinfo — `https://user:pw@host/`
+/// would put credentials on curl's argv for every local process that can
+/// read the command line, outside the TLS channel entirely. The contract
+/// is credential-free URLs: a binding needing authentication carries
+/// credential material through a private channel, never the request
+/// target. Only the authority segment is inspected — `@` in a path or
+/// query is data, not an identity.
+fn url_has_userinfo(url: &str) -> bool {
+    url.get("https://".len()..)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|authority| authority.contains('@'))
 }
 
 fn intent_of(binding: &Binding) -> HookIntent {
@@ -442,13 +479,28 @@ fn lower(
     };
     let mut lowered = Lowered::default();
     for binding in bindings {
-        let support = surface_support(&descriptor.surface, binding);
+        let mut support = surface_support(&descriptor.surface, binding);
+        // An unenforceable combination: an Enforce intent on a surface
+        // that cannot spell a host-observable denial for the bound event
+        // would abstain on every unresolved outcome — a silent pass.
+        // Reject at declaration rather than installing a hook that can
+        // never veto.
+        let unenforceable = support != Support::Unsupported
+            && intent_of(binding) == HookIntent::Enforce
+            && !deny_possible(harness, binding.event);
+        if unenforceable {
+            support = Support::Unsupported;
+        }
         let item = format!("lifecycle.{}", binding.name);
         match support {
             Support::Unsupported => lowered.report.push(install::SupportEntry {
                 item,
                 support,
-                note: Some(fallback_note(&descriptor.surface, binding.event)),
+                note: Some(if unenforceable {
+                    "surface cannot spell a denial on the bound event — enforce intent unenforceable".to_owned()
+                } else {
+                    fallback_note(&descriptor.surface, binding.event)
+                }),
             }),
             _ => {
                 lowered.decls.push(hook_decl(harness, set, binding));
@@ -645,14 +697,43 @@ fn claim_token(dir: &Path, name: &str, proof: Option<&str>) -> std::io::Result<C
     }
 }
 
-/// Whether the held token's dispatch was confirmed: a confirmed token
-/// carries a `confirmed` trailer line the fire transaction appends after
-/// a successful dispatch, so a later guarded delivery can distinguish a
-/// settled claim from an uncertain or in-flight one.
-fn token_confirmed(dir: &Path, name: &str) -> bool {
-    std::fs::read_to_string(dir.join(name))
-        .map(|t| t.lines().any(|l| l == "confirmed"))
-        .unwrap_or(false)
+/// What a held token's trailer proves for an enforcement binding
+/// deciding whether abstaining is honest — `(settled, vetoed)`.
+/// `settled` means a `confirmed` trailer stands *with a recorded
+/// verdict*: a bare `confirmed` line from before verdicts were recorded
+/// proves the dispatch settled but cannot vouch for its outcome, so it
+/// reads as unresolved here. `vetoed` means the recorded outcome was a
+/// deny or an escalation — replaying a plain abstention would silently
+/// drop a verdict an earlier delivery already established.
+fn held_outcome(dir: &Path, name: &str) -> (bool, bool) {
+    let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
+        // Unreadable — unresolved.
+        return (false, false);
+    };
+    let mut settled = false;
+    let mut vetoed = false;
+    let mut verdict_known = false;
+    for line in text.lines() {
+        match line {
+            "confirmed" => settled = true,
+            "confirmed pass" => {
+                settled = true;
+                verdict_known = true;
+            }
+            "confirmed deny" | "confirmed escalate" => {
+                settled = true;
+                vetoed = true;
+                verdict_known = true;
+            }
+            _ => {}
+        }
+    }
+    // A settled hold with no recorded verdict is unresolved, not a pass.
+    if settled && !verdict_known {
+        (false, false)
+    } else {
+        (settled, vetoed)
+    }
 }
 
 /// What the guard decided for this delivery.
@@ -662,11 +743,14 @@ enum GuardClaim {
     /// A slot was claimed; the path releases it if nothing is dispatched.
     Claimed(PathBuf),
     /// Already claimed or exhausted — the reaction must not run.
-    /// `settled` means every held claim was confirmed; an unsettled hold
-    /// (an uncertain dispatch, or a delivery still in flight) leaves an
-    /// enforcement binding's outcome unresolved — it must deny, not
-    /// abstain on the strength of a token it cannot read a decision from.
-    Guarded { settled: bool },
+    /// `settled` means every held claim was confirmed with a recorded
+    /// verdict; `vetoed` means that recorded outcome was a denial or an
+    /// escalation the replay must preserve. An unsettled hold (an
+    /// uncertain dispatch, a delivery still in flight, or a claim whose
+    /// verdict was never recorded) leaves an enforcement binding's
+    /// outcome unresolved — it must deny, not abstain on the strength of
+    /// a token it cannot read a decision from.
+    Guarded { settled: bool, vetoed: bool },
 }
 
 /// The slot digest for a guard key too long to carry in a filename —
@@ -678,6 +762,9 @@ use eval::fnv1a_128;
 
 /// Claim the guard for this delivery. `Guarded` means the delivery is
 /// fenced — the token already stands for this key or the bound is spent.
+/// `enforce` says the caller will read the recorded verdict: only an
+/// enforcement binding pays for the held-token reads — an observer's
+/// skip decision needs no verdicts.
 fn claim_guard(
     spec: &Spec,
     payload: &Value,
@@ -685,17 +772,28 @@ fn claim_guard(
     dir: &Path,
     cx: &Patterns<'_>,
     diagnostics: &mut Vec<String>,
+    enforce: bool,
 ) -> Result<GuardClaim, std::io::Error> {
     let base = token_base(spec);
+    // The held-token outcome an enforcement binding needs — an observer
+    // abstains the same way either way, so it reads nothing.
+    let outcome = |name: &str| {
+        if enforce {
+            held_outcome(dir, name)
+        } else {
+            (true, false)
+        }
+    };
     match &spec.binding.guard {
         Guard::Every => Ok(GuardClaim::Unbounded),
         Guard::OncePerSession => {
             let name = format!("{base}.once");
             match claim_token(dir, &name, None)? {
                 Claim::Claimed(path) => Ok(GuardClaim::Claimed(path)),
-                _ => Ok(GuardClaim::Guarded {
-                    settled: token_confirmed(dir, &name),
-                }),
+                _ => {
+                    let (settled, vetoed) = outcome(&name);
+                    Ok(GuardClaim::Guarded { settled, vetoed })
+                }
             }
         }
         Guard::OncePer { key } => {
@@ -713,9 +811,10 @@ fn claim_guard(
                 let name = format!("{base}-{encoded}.once");
                 return match claim_token(dir, &name, None)? {
                     Claim::Claimed(path) => Ok(GuardClaim::Claimed(path)),
-                    _ => Ok(GuardClaim::Guarded {
-                        settled: token_confirmed(dir, &name),
-                    }),
+                    _ => {
+                        let (settled, vetoed) = outcome(&name);
+                        Ok(GuardClaim::Guarded { settled, vetoed })
+                    }
                 };
             }
             for chain in 0..64u32 {
@@ -732,48 +831,129 @@ fn claim_guard(
                 match claim_token(dir, &name, Some(&typed))? {
                     Claim::Claimed(path) => return Ok(GuardClaim::Claimed(path)),
                     Claim::Held => {
-                        return Ok(GuardClaim::Guarded {
-                            settled: token_confirmed(dir, &name),
-                        })
+                        let (settled, vetoed) = outcome(&name);
+                        return Ok(GuardClaim::Guarded { settled, vetoed });
                     }
                     Claim::Foreign => continue,
                 }
             }
-            Ok(GuardClaim::Guarded { settled: false })
+            Ok(GuardClaim::Guarded {
+                settled: false,
+                vetoed: false,
+            })
         }
         Guard::AtMost { n } => {
-            // One atomic create per claim under the caller's lock:
-            // `.next` carries the persistent high-water hint so a
-            // delivery probes only the first free slot. There is no
-            // permanent exhaustion marker — the quota is spent only by
-            // claims still held, so a slot a never-dispatched delivery
-            // released is reclaimable on the next pass instead of
-            // sealing the guard forever on an external failure.
-            let hint = std::fs::read_to_string(dir.join(format!("{base}.next")))
-                .ok()
-                .and_then(|t| t.trim().parse::<u64>().ok())
-                .unwrap_or(1)
-                .max(1);
-            let mut settled = true;
-            for slot in (hint..=*n).chain(1..hint.min(n.saturating_add(1))) {
-                let name = format!("{base}.{slot}");
-                match claim_token(dir, &name, None)? {
-                    Claim::Claimed(path) => {
-                        // Advisory only — a stale hint costs a probe,
-                        // never a lost or double claim.
-                        let _ = std::fs::write(
-                            dir.join(format!("{base}.next")),
-                            (slot + 1).to_string(),
-                        );
-                        return Ok(GuardClaim::Claimed(path));
-                    }
-                    Claim::Held if !token_confirmed(dir, &name) => settled = false,
-                    _ => {}
+            // The suppressed fast path: one directory listing enumerates
+            // the held slots — an exhausted quota no longer costs one
+            // atomic claim probe (with its private-dir checks) per slot
+            // per suppressed delivery. Under the same session lock an
+            // enforcement binding records the verdict-aware scan in an
+            // exhaustion marker keyed by the slot list it covered, so a
+            // suppressed delivery does not re-read every held token
+            // either; a released or externally freed slot shows up as a
+            // different list and invalidates the record. Undispatched
+            // releases delete the marker outright.
+            let prefix = format!("{base}.");
+            let mut held: Vec<u64> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()?
+                        .strip_prefix(&prefix)?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .collect();
+            held.sort_unstable();
+            for slot in 1..=*n {
+                if held.binary_search(&slot).is_ok() {
+                    continue;
+                }
+                match claim_token(dir, &format!("{base}.{slot}"), None)? {
+                    Claim::Claimed(path) => return Ok(GuardClaim::Claimed(path)),
+                    // The listing raced a concurrent claim — the slot is
+                    // held after all; keep `held` sorted for the probes.
+                    _ => held.insert(held.partition_point(|&s| s < slot), slot),
                 }
             }
-            Ok(GuardClaim::Guarded { settled })
+            if !enforce {
+                return Ok(GuardClaim::Guarded {
+                    settled: true,
+                    vetoed: false,
+                });
+            }
+            // Every slot stands. A marker is valid only while the slot
+            // list it covered is unchanged — a settled or vetoed record
+            // answers without re-reading the tokens.
+            let marker = dir.join(format!("{base}.exhausted"));
+            let recorded = std::fs::read_to_string(&marker).ok().and_then(|text| {
+                let (status, slots) = text.trim().split_once(':')?;
+                let slots = slots
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<u64>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?;
+                Some((status.to_owned(), slots))
+            });
+            if let Some((status, slots)) = recorded {
+                if slots == held {
+                    match status.as_str() {
+                        "settled" => {
+                            return Ok(GuardClaim::Guarded {
+                                settled: true,
+                                vetoed: false,
+                            })
+                        }
+                        "vetoed" => {
+                            return Ok(GuardClaim::Guarded {
+                                settled: true,
+                                vetoed: true,
+                            })
+                        }
+                        // "open" — verdicts may have landed since the
+                        // scan; re-verify and upgrade the record below.
+                        _ => {}
+                    }
+                }
+            }
+            let mut settled = true;
+            let mut vetoed = false;
+            for slot in 1..=*n {
+                let (ok, deny) = held_outcome(dir, &format!("{base}.{slot}"));
+                settled &= ok;
+                vetoed |= deny;
+            }
+            let status = if !settled {
+                "open"
+            } else if vetoed {
+                "vetoed"
+            } else {
+                "settled"
+            };
+            let slots = held
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = std::fs::write(&marker, format!("{status}:{slots}\n"));
+            Ok(GuardClaim::Guarded { settled, vetoed })
         }
     }
+}
+
+/// How a binding's incremental condition resolved. A clean miss is
+/// non-applicability — the binding simply does not apply to this
+/// delivery. A *faulted* evaluation is not a miss: the predicate could
+/// not be decided, so the binding's applicability is unresolved — an
+/// enforcement binding must deny rather than pass on an undecided gate.
+enum Condition {
+    Holds,
+    Misses,
+    Faulted,
 }
 
 fn eval_condition(
@@ -782,14 +962,21 @@ fn eval_condition(
     state: &State,
     cx: &Patterns<'_>,
     diagnostics: &mut Vec<String>,
-) -> bool {
+) -> Condition {
     match &spec.binding.condition {
-        None => true,
+        None => Condition::Holds,
         Some(cond) => {
             let mut violations = Vec::new();
             let value = eval::eval(cond, payload, state, cx, &mut violations);
-            diagnostics.extend(violations);
-            eval::truthy(&value)
+            diagnostics.extend(violations.iter().cloned());
+            if !violations.is_empty() {
+                return Condition::Faulted;
+            }
+            if eval::truthy(&value) {
+                Condition::Holds
+            } else {
+                Condition::Misses
+            }
         }
     }
 }
@@ -990,8 +1177,8 @@ fn finish_command(
 /// keeps one logical dispatch on one URL — curl's `{a,b}`/`[n-m]` globbing
 /// would turn a single argument into several sends — `--proto` and
 /// `--proto-redir` refuse anything but HTTPS (a redirect cannot downgrade
-/// or change scheme), `--data-raw @-` reads the body literally from the
-/// private stdin pipe so neither the request body nor a credential-bearing
+/// or change scheme), `--data-binary @-` reads the body literally from
+/// the private stdin pipe so neither the request body nor a credential-bearing
 /// argument ever appears in the child process's argument list, and the
 /// destination passes after `--` so an endpoint value is always one
 /// literal URL, never parsed as an option. Diagnostics carry status codes
@@ -1011,6 +1198,11 @@ fn curl_args(
 ) -> Result<Vec<String>, String> {
     if !is_https(url) {
         return Err("reaction destination is not an https URL — refusing transport".to_owned());
+    }
+    if url_has_userinfo(url) {
+        return Err(
+            "reaction destination carries userinfo — credentials never ride argv".to_owned(),
+        );
     }
     if method.is_empty()
         || !method
@@ -1042,7 +1234,11 @@ fn curl_args(
     if has_body {
         args.push("-H".to_owned());
         args.push("content-type: application/json".to_owned());
-        args.push("--data-raw".to_owned());
+        // `--data-binary @-` is the stdin-reading binary upload form —
+        // the request body actually crosses the child boundary through
+        // the private pipe. `--data-raw @-` would send the literal
+        // bytes "@-" while still reporting whatever the server answered.
+        args.push("--data-binary".to_owned());
         args.push("@-".to_owned());
     }
     args.push("-w".to_owned());
@@ -1143,11 +1339,25 @@ fn run_curl(
     } else {
         let _ = reader.join_bounded(Duration::from_secs(1));
     }
-    if let Some(writer) = writer {
-        if let Some(Err(e)) = writer.join_bounded(Duration::from_secs(5)) {
-            diagnostics.push(format!("reaction curl stdin write failed: {e}"));
-        }
-    }
+    // The request body must have fully crossed the pipe: a failed or
+    // unfinished stdin write means the request that landed — if any —
+    // is not the envelope we meant to send, so no exit status can
+    // confirm delivery. Unknown, conservatively — never NotDispatched,
+    // because a truncated request may still have had an effect.
+    let body_delivered = match writer {
+        Some(writer) => match writer.join_bounded(Duration::from_secs(5)) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                diagnostics.push(format!("reaction curl stdin write failed: {e}"));
+                false
+            }
+            None => {
+                diagnostics.push("reaction curl stdin writer did not finish".to_owned());
+                false
+            }
+        },
+        None => true,
+    };
     if !status.success() {
         let code = status.code().unwrap_or(-1);
         diagnostics.push(format!("reaction curl exited {code}"));
@@ -1156,6 +1366,10 @@ fn run_curl(
             1..=7 | 35 | 51 | 58..=60 | 77 | 83 | 90 | 96 | 97 => Dispatch::NotDispatched,
             _ => Dispatch::Uncertain,
         });
+    }
+    if !body_delivered {
+        diagnostics.push("reaction request body was not fully written".to_owned());
+        return Err(Dispatch::Uncertain);
     }
     let text = match stdout {
         Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -1356,29 +1570,128 @@ fn bound_contract(intent: HookIntent, contract: &mut Value) {
     }
 }
 
-/// Whether a produced contract actually establishes a decision for the
-/// host — the enforcement vocabulary every surface the engine lowers
-/// speaks: a top-level `decision` or `continue`, antigravity's
-/// `terminationBehavior`, or the claude dialect's
-/// `hookSpecificOutput.permissionDecision`. A helper that exited
-/// successfully but answered `{}`, a bare context block, or a decision
-/// member with a non-scalar value cannot establish one — an applicable
-/// enforcement binding then owes the host a denial, not an abstention.
-fn establishes_decision(contract: &Value) -> bool {
+/// Whether a produced contract actually establishes a decision the
+/// selected harness can act on for this event — not merely whether some
+/// member looks decision-shaped. The accepted vocabulary is per
+/// wire-contract family, taken from the same capability table `emit`
+/// lowers through: the generic (claude) dialect's `decision` verdicts
+/// and `hookSpecificOutput.permissionDecision`, cursor's `continue`
+/// flag, antigravity's documented `decision` domain and
+/// `terminationBehavior`. A decision member whose *value* the host does
+/// not consult — a made-up verdict string, an `{}` answer, a bare
+/// context block — establishes nothing; an applicable enforcement
+/// binding then owes the host a denial, not an abstention.
+fn establishes_decision(harness: &str, contract: &Value) -> bool {
     let Some(map) = contract.as_object() else {
         return false;
     };
-    for key in ["decision", "terminationBehavior"] {
-        if map.get(key).is_some_and(Value::is_string) {
-            return true;
+    let family = crate::caps::capabilities(harness)
+        .map(|c| c.family)
+        .unwrap_or_default();
+    match family {
+        "cursor" => map.get("continue").is_some_and(Value::is_boolean),
+        "antigravity" => {
+            matches!(
+                map.get("decision").and_then(Value::as_str),
+                Some("allow" | "deny" | "continue" | "stop")
+            ) || map.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
+        }
+        _ => {
+            matches!(
+                map.get("decision").and_then(Value::as_str),
+                Some(
+                    "block"
+                        | "deny"
+                        | "approve"
+                        | "allow"
+                        | "defer"
+                        | "ask"
+                        | "forward"
+                        | "escalate"
+                )
+            ) || map.get("continue").is_some_and(Value::is_boolean)
+                || map
+                    .get("hookSpecificOutput")
+                    .and_then(Value::as_object)
+                    .is_some_and(|hso| {
+                        matches!(
+                            hso.get("permissionDecision").and_then(Value::as_str),
+                            Some("allow" | "deny" | "ask")
+                        )
+                    })
         }
     }
-    if map.get("continue").is_some_and(Value::is_boolean) {
-        return true;
+}
+
+/// Whether the contract's decision is a host-observable denial, per the
+/// same family vocabulary — the verdict a held token records so a later
+/// guarded delivery can replay the applicable outcome.
+fn contract_denies(harness: &str, contract: &Value) -> bool {
+    let Some(map) = contract.as_object() else {
+        return false;
+    };
+    let family = crate::caps::capabilities(harness)
+        .map(|c| c.family)
+        .unwrap_or_default();
+    let top = map.get("decision").and_then(Value::as_str);
+    match family {
+        "cursor" => map.get("continue") == Some(&Value::Bool(false)),
+        "antigravity" => {
+            matches!(top, Some("deny") | Some("continue"))
+                || map.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
+        }
+        _ => {
+            matches!(top, Some("block") | Some("deny"))
+                || map.get("continue") == Some(&Value::Bool(false))
+                || map
+                    .get("hookSpecificOutput")
+                    .and_then(Value::as_object)
+                    .and_then(|hso| hso.get("permissionDecision"))
+                    .and_then(Value::as_str)
+                    == Some("deny")
+        }
     }
-    map.get("hookSpecificOutput")
-        .and_then(Value::as_object)
-        .is_some_and(|hso| hso.get("permissionDecision").is_some_and(Value::is_string))
+}
+
+/// The verdict label a confirmed dispatch leaves on its token: `deny`
+/// when the delivered contract vetoes, `escalate` when it defers or
+/// forwards for review (a guarded replay cannot reproduce a review, so
+/// it denies rather than abstaining), `pass` otherwise. A bare legacy
+/// `confirmed` line carries no verdict and reads as unresolved.
+fn contract_verdict(harness: &str, contract: &Value) -> &'static str {
+    if contract_denies(harness, contract) {
+        return "deny";
+    }
+    let escalated = contract
+        .get("decision")
+        .and_then(Value::as_str)
+        .is_some_and(|d| matches!(d, "defer" | "forward" | "escalate" | "ask"))
+        || contract
+            .get("hookSpecificOutput")
+            .and_then(Value::as_object)
+            .and_then(|hso| hso.get("permissionDecision"))
+            .and_then(Value::as_str)
+            == Some("ask");
+    if escalated {
+        "escalate"
+    } else {
+        "pass"
+    }
+}
+
+/// Whether this harness's contract can spell a host-observable denial on
+/// `event` — an Enforce binding installed where the denial cannot emit
+/// would abstain on every unresolved outcome, which is a silent pass.
+/// The check is the same emission path a fire-time denial takes: a
+/// `Block` response lowered through `emit`, then read back against the
+/// family vocabulary.
+fn deny_possible(harness: &str, event: HookEvent) -> bool {
+    let rsp = crate::eval::Response {
+        decision: crate::eval::Decision::Block,
+        ..Default::default()
+    };
+    crate::emit::emit(harness, event.into(), &rsp)
+        .is_ok_and(|contract| establishes_decision(harness, &contract))
 }
 
 /// The harness-native denial for an enforcement binding that could not
@@ -1423,6 +1736,7 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
     let state_dir = expand_home(state_dir.unwrap_or(&spec.state_dir));
     let state_dir = state_dir.as_path();
     let mut diagnostics = Vec::new();
+    let enforce = intent_of(&spec.binding) == HookIntent::Enforce;
 
     // Transaction 1 — under the session lock: the seen counter commits
     // immediately, so a crash after this point still counts the delivery.
@@ -1464,8 +1778,24 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
         diagnostics,
     };
 
-    if !eval_condition(spec, payload, &state, &patterns, &mut diagnostics) {
-        return skip(Skip::ConditionFalse, diagnostics);
+    match eval_condition(spec, payload, &state, &patterns, &mut diagnostics) {
+        Condition::Holds => {}
+        Condition::Misses => return skip(Skip::ConditionFalse, diagnostics),
+        Condition::Faulted => {
+            // The applicability predicate faulted — for an enforcement
+            // binding that is an unresolved authorization, not a miss.
+            if enforce {
+                diagnostics
+                    .push("enforcement condition could not be evaluated — denying".to_owned());
+                return FireOutcome {
+                    fired: false,
+                    skipped: Some(Skip::ConditionFalse),
+                    contract: deny_contract(spec, &mut diagnostics),
+                    diagnostics,
+                };
+            }
+            return skip(Skip::ConditionFalse, diagnostics);
+        }
     }
 
     let dir = token_dir(state_dir, session);
@@ -1476,14 +1806,22 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
         Guard::Every => None,
         _ => eval::lock_state(state_dir, session),
     };
-    let claim = match claim_guard(spec, payload, &state, &dir, &patterns, &mut diagnostics) {
+    let claim = match claim_guard(
+        spec,
+        payload,
+        &state,
+        &dir,
+        &patterns,
+        &mut diagnostics,
+        enforce,
+    ) {
         Ok(claim) => claim,
         Err(e) => {
             diagnostics.push(format!("guard token could not be claimed: {e}"));
             drop(guard_lock);
             // An enforcement binding whose guard cannot even be read has
             // an unresolved outcome — fail closed rather than abstain.
-            if intent_of(&spec.binding) == HookIntent::Enforce {
+            if enforce {
                 return FireOutcome {
                     fired: false,
                     skipped: Some(Skip::Unclaimable),
@@ -1495,15 +1833,17 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
         }
     };
     let claimed = match claim {
-        GuardClaim::Guarded { settled } => {
+        GuardClaim::Guarded { settled, vetoed } => {
             drop(guard_lock);
-            // A held token is not a decision. Only a settled guard —
-            // every held claim confirmed — is a valid abstention for an
-            // enforcement binding; an uncertain or in-flight hold leaves
-            // the outcome unresolved and the host must see a denial.
-            if intent_of(&spec.binding) == HookIntent::Enforce && !settled {
-                diagnostics
-                    .push("enforcement guard holds an unconfirmed claim — denying".to_owned());
+            // A held token is not a decision. Only a settled, unvetoed
+            // guard — every held claim confirmed to a passing verdict —
+            // is a valid abstention for an enforcement binding; an
+            // uncertain hold or a recorded deny/escalation replays the
+            // host's denial rather than passing on a dispatch marker.
+            if enforce && (!settled || vetoed) {
+                diagnostics.push(
+                    "enforcement guard holds an unresolved or vetoed claim — denying".to_owned(),
+                );
                 return FireOutcome {
                     fired: false,
                     skipped: Some(Skip::Guarded),
@@ -1530,8 +1870,10 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
         // An enforcement binding that could not produce a valid decision
         // delivers the host's denial — abstaining would let the action
         // proceed unguarded. A confirmed dispatch still has to establish
-        // a decision: an empty or decisionless contract abstains too.
-        (HookIntent::Enforce, Dispatch::Confirmed) if establishes_decision(&contract) => {}
+        // a decision the host honors: an empty or decisionless contract
+        // abstains too.
+        (HookIntent::Enforce, Dispatch::Confirmed)
+            if establishes_decision(&spec.harness, &contract) => {}
         (HookIntent::Enforce, _) => contract = deny_contract(spec, &mut diagnostics),
         // An observation or rewrite binding speaks only its own channel,
         // whatever the helper printed.
@@ -1548,6 +1890,12 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
                 let _release_lock = eval::lock_state(state_dir, session);
                 if let Err(e) = std::fs::remove_file(path) {
                     diagnostics.push(format!("guard token release failed: {e}"));
+                }
+                // A freed slot invalidates a recorded quota exhaustion —
+                // the record was written under this same lock.
+                if matches!(spec.binding.guard, Guard::AtMost { .. }) {
+                    let _ =
+                        std::fs::remove_file(dir.join(format!("{}.exhausted", token_base(spec))));
                 }
             }
             diagnostics.push("reaction was never dispatched — the claim is released".into());
@@ -1568,10 +1916,15 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
             // unmarked reads as an eternally uncertain claim.
             let confirm = |diagnostics: &mut Vec<String>| {
                 if let Some(path) = &claimed {
+                    // The recorded verdict rides the confirmation: a
+                    // later guarded delivery replays a deny or an
+                    // escalation instead of abstaining on the strength
+                    // of a bare dispatch marker.
+                    let verdict = contract_verdict(&spec.harness, &contract);
                     if let Err(e) = std::fs::OpenOptions::new()
                         .append(true)
                         .open(path)
-                        .and_then(|mut f| f.write_all(b"\nconfirmed"))
+                        .and_then(|mut f| f.write_all(format!("\nconfirmed {verdict}").as_bytes()))
                     {
                         diagnostics.push(format!("guard token confirmation failed: {e}"));
                     }
@@ -1688,11 +2041,24 @@ fn sweep_state_dir(dir: &Path, session: &str) {
             if !canonical(enc) || path == current_state {
                 continue;
             }
-            // Reclaim only inside this session's lock — a live holder
-            // keeps its state; evidence is re-read inside the lock.
-            let Some(_lock) = eval::lock_named(dir, enc) else {
+            // Metadata first: only a plausibly-expired candidate earns a
+            // lock attempt, and the attempt is the dedicated single
+            // try-lock — a live holder's lock stays busy and the entry
+            // waits for the next round instead of chaining waits behind
+            // unrelated sessions' commits.
+            let aged = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|d| d.as_secs() < epoch_secs().saturating_sub(ttl));
+            if !aged {
+                continue;
+            }
+            let eval::LockAttempt::Held(_lock) = eval::try_lock_named(dir, enc) else {
                 continue;
             };
+            // Reclaim only inside this session's lock — a live holder
+            // keeps its state; activity evidence is re-read inside it.
             if stale(&path) {
                 let _ = std::fs::remove_file(&path);
             }
@@ -1718,7 +2084,20 @@ fn sweep_state_dir(dir: &Path, session: &str) {
             if !canonical(&enc) || enc == current_tokens {
                 continue;
             }
-            let Some(_lock) = eval::lock_named(dir, &enc) else {
+            // Same pre-filter: recent structural activity (a claim or a
+            // release bumps the directory's mtime) means the session is
+            // not a candidate at all — no lock attempt.
+            let aged = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|d| d.as_secs() < epoch_secs().saturating_sub(ttl));
+            if !aged {
+                continue;
+            }
+            // One non-blocking try-lock — busy means the session is
+            // mid-transaction and cannot be proven idle: next round.
+            let eval::LockAttempt::Held(_lock) = eval::try_lock_named(dir, &enc) else {
                 continue;
             };
             let state_file = dir.join(".ahe-state").join(format!("{enc}.json"));
@@ -2245,6 +2624,77 @@ mod tests {
     }
 
     #[test]
+    fn the_reaction_transport_rejects_userinfo_and_uploads_via_stdin() {
+        // Credentials on argv are readable by every local process — the
+        // URL contract is credential-free at both declaration and
+        // transport, and diagnostics never echo the destination.
+        assert!(curl_args("https://user:pw@example.test/hook", "POST", true, false).is_err());
+        assert!(curl_args("https://example.test/hook?u=a@b", "POST", true, false).is_ok());
+        let issues = validate(
+            "ops",
+            &[binding(
+                "call",
+                HookEvent::Stop,
+                Reaction::Http {
+                    url: "https://user:pw@example.test/hook".to_owned(),
+                    method: None,
+                    body: None,
+                },
+            )],
+        );
+        assert!(issues.iter().any(|i| i.contains("userinfo")), "{issues:?}");
+        // The request body crosses the private stdin pipe — the binary
+        // upload form, never a literal argument.
+        let args = curl_args("https://example.test/hook", "POST", true, false).expect("args");
+        let pos = args
+            .iter()
+            .position(|a| a == "--data-binary")
+            .expect("stdin upload form");
+        assert_eq!(args[pos + 1], "@-");
+        assert!(!args.iter().any(|a| a == "--data-raw"));
+        // The URL rides after `--` so it can never parse as an option.
+        assert_eq!(args.iter().position(|a| a == "--"), Some(args.len() - 2));
+    }
+
+    #[test]
+    fn an_enforcement_binding_replays_a_recorded_denial() {
+        // A held token confirmed with a deny verdict: the next guarded
+        // delivery replays the host's denial instead of abstaining on
+        // the strength of a bare dispatch marker.
+        let dir = std::env::temp_dir().join(format!("ahe-replay-{}", std::process::id()));
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                intent: Some(HookIntent::Enforce),
+                guard: Guard::OncePerSession,
+                ..binding(
+                    "gate",
+                    HookEvent::PreToolUse,
+                    Reaction::Command {
+                        command: "exit 1".to_owned(),
+                    },
+                )
+            },
+        };
+        let tokens = token_dir(&dir, "s1");
+        std::fs::create_dir_all(&tokens).unwrap();
+        std::fs::write(tokens.join("ops-gate.once"), "confirmed deny\n").unwrap();
+        let outcome = fire(&spec, &json!({}), "s1", None);
+        assert_eq!(outcome.contract["decision"], "block");
+        assert_eq!(outcome.skipped, Some(Skip::Guarded));
+        // A bare `confirmed` marker from before verdicts were recorded
+        // proves dispatch settled but cannot vouch for the outcome —
+        // unresolved means deny, not abstain.
+        std::fs::write(tokens.join("ops-gate.once"), "confirmed\n").unwrap();
+        let outcome = fire(&spec, &json!({}), "s1", None);
+        assert_eq!(outcome.contract["decision"], "block");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_enforcement_binding_denies_an_abstaining_contract() {
         // The helper ran cleanly and answered `{}` — a valid dispatch that
         // still establishes no decision. An applicable enforcement hook
@@ -2359,10 +2809,12 @@ mod tests {
         std::fs::create_dir_all(&stale_tokens).unwrap();
         let stale_token = stale_tokens.join("ops-receipt.once");
         std::fs::write(&stale_token, "").unwrap();
-        for path in [&stale_state, &stale_token] {
-            std::fs::File::options()
-                .write(true)
-                .open(path)
+        // The sweep's metadata pre-filter reads the token *directory's*
+        // mtime as structural activity — a claim or a release bumps it —
+        // so a stale candidate must age the directory itself, not only
+        // the files inside.
+        for path in [&stale_state, &stale_tokens, &stale_token] {
+            std::fs::File::open(path)
                 .unwrap()
                 .set_modified(old)
                 .unwrap();

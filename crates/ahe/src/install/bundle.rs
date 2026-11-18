@@ -314,7 +314,7 @@ fn values_overlap(a: &Value, b: &Value) -> bool {
 
 /// What an installed bundle left on disk, per artifact — enough to remove
 /// exactly its own contributions later.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LedgerArtifact {
     path: String,
@@ -332,30 +332,87 @@ struct LedgerArtifact {
     /// recorded `original` and `fragment` rebuild it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contributions: Option<Value>,
-    /// Durable applied ownership — whether this install's apply actually
-    /// wrote the file. `Some(true)` the recorded apply wrote it;
-    /// `Some(false)` the file was already in the requested state at a
-    /// first install, so it was never ours; `None` means ownership is
-    /// unprovable — a resumed install found the file already in state and
-    /// an earlier interrupted attempt is indistinguishable from an
-    /// independent matching write, as is a ledger recorded before this
-    /// field existed. Restore preserves and reports unprovable files
-    /// rather than claiming them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    applied: Option<bool>,
+    /// Durable applied ownership — whether this install's apply provably
+    /// wrote the file. The record spells the state explicitly:
+    /// `Written` the recorded apply wrote it — affirmative ownership;
+    /// `Unwritten` it was already in the requested state at a first
+    /// install, provably never ours; `Unknown` a resumed install found
+    /// the file already in state and an earlier interrupted attempt is
+    /// indistinguishable from an independent matching write. `None` —
+    /// the field absent — is only a *legacy* record predating the field:
+    /// on a committed ledger it implies ownership (the old record could
+    /// only land after a complete apply), on a pending record it is
+    /// unprovable. Restore preserves and reports unprovable files rather
+    /// than claiming them.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "ser_applied",
+        deserialize_with = "de_applied"
+    )]
+    applied: Option<AppliedOwnership>,
+}
+
+/// The recorded applied-ownership state — serialized explicitly as a
+/// string so `Unknown` is provably distinct from the field's historical
+/// absence (`None`). Reads stay compatible with records the previous
+/// development head wrote (`true`/`false`); an explicit `null` is a
+/// recorded state, not an absent field — it maps to `Unknown`, the
+/// conservative reading, rather than letting a crafted record erase its
+/// own ownership marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppliedOwnership {
+    Written,
+    Unwritten,
+    Unknown,
+}
+
+fn ser_applied<S: serde::Serializer>(
+    applied: &Option<AppliedOwnership>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match applied {
+        Some(AppliedOwnership::Written) => serializer.serialize_str("written"),
+        Some(AppliedOwnership::Unwritten) => serializer.serialize_str("unwritten"),
+        Some(AppliedOwnership::Unknown) => serializer.serialize_str("unknown"),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn de_applied<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AppliedOwnership>, D::Error> {
+    let ownership = match Option::<serde_json::Value>::deserialize(deserializer)? {
+        // Field absent → `default` gives `None` upstream; an explicit
+        // `null` lands here and is a recorded state — `Unknown`, the
+        // conservative reading.
+        None | Some(serde_json::Value::Null) => Some(AppliedOwnership::Unknown),
+        // Records the previous development head wrote (`true`/`false`)
+        // keep their meaning.
+        Some(serde_json::Value::Bool(true)) => Some(AppliedOwnership::Written),
+        Some(serde_json::Value::Bool(false)) => Some(AppliedOwnership::Unwritten),
+        Some(serde_json::Value::String(text)) => match text.as_str() {
+            "written" => Some(AppliedOwnership::Written),
+            "unwritten" => Some(AppliedOwnership::Unwritten),
+            "unknown" => Some(AppliedOwnership::Unknown),
+            _ => return Err(serde::de::Error::custom("invalid applied ownership record")),
+        },
+        Some(_) => return Err(serde::de::Error::custom("invalid applied ownership record")),
+    };
+    Ok(ownership)
 }
 
 /// One manifest-declared extra artifact, recorded at install time — the
 /// provenance that lets uninstall re-authorize extra-artifact records the
 /// way the install did, without ever seeing the manifest again.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LedgerExtra {
     path: String,
     mode: WriteMode,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Ledger {
     schema: String,
@@ -806,12 +863,14 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         let committed = ledgers.iter().find(|ledger| ledger.name == bundle.name);
         let reinstalled = committed.is_some_and(|ledger| ledger.fingerprint() == fingerprint);
 
-        let mut ledger = if let Some(pending) = pending.filter(|_| resume) {
-            pending
-        } else if reinstalled {
-            // The committed ledger holds the pre-first-install originals —
-            // nothing new to record.
+        // A committed record with the same fingerprint carries evidence a
+        // pending record never gathered — the parked record's ownership
+        // state is all-unproven, so resuming it over the committed one
+        // would discard what the first commit already proved.
+        let mut ledger = if reinstalled {
             committed.expect("checked").clone()
+        } else if let Some(pending) = pending.filter(|_| resume) {
+            pending
         } else {
             let mut artifacts = Vec::with_capacity(plan.artifacts.len());
             for (index, artifact) in plan.artifacts.iter().enumerate() {
@@ -831,7 +890,10 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                     fragment: artifact.content.clone(),
                     original: original.clone(),
                     contributions: contributions(artifact, original.as_deref(), state.doc.as_ref()),
-                    applied: None,
+                    // Explicitly unproven at park time — distinct from a
+                    // legacy record's absent field, which a committed
+                    // ledger reads as implicit ownership.
+                    applied: Some(AppliedOwnership::Unknown),
                 });
             }
             let ledger = Ledger {
@@ -854,7 +916,16 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             };
             // Park the record before the first host file changes — the crash
             // window keeps a rollback baseline instead of trusting
-            // already-rewritten files as "originals" on retry.
+            // already-rewritten files as "originals" on retry. Provenance
+            // is sensitive: refuse a foreign-owned or traversable pending
+            // directory rather than staging evidence other users can read.
+            crate::eval::private_dir(&root.join(PENDING_DIR)).map_err(|source| {
+                InstallError::Ledger {
+                    path: root.join(PENDING_DIR),
+                    source,
+                    unrestored: Vec::new(),
+                }
+            })?;
             let text = ledger_text(&ledger);
             write_confined(root, &pending_relative(&bundle.name), &text).map_err(|source| {
                 InstallError::Ledger {
@@ -878,23 +949,56 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             result => result.map_err(InstallError::Apply)?,
         };
         // Durable applied ownership: which files this install's apply
-        // actually wrote. A first install leaves `Some(false)` on files it
+        // actually wrote. A first install leaves `Unwritten` on files it
         // never had to touch; a resumed install that found a file already
         // in state cannot prove ownership — an earlier interrupted
         // attempt and an independent matching write are indistinguishable
-        // — so the record stays `None` and restore preserves + reports
-        // rather than claiming a file it cannot prove it wrote. A resumed
-        // record that already carried evidence (a committed ledger parked
-        // by a crash knows what its apply wrote) keeps it.
+        // — so the record stays `Unknown` and restore preserves + reports
+        // rather than claiming a file it cannot prove it wrote. A
+        // committed record's established evidence stands untouched.
         for artifact in &mut ledger.artifacts {
             let target = root.join(&artifact.path);
             artifact.applied = if apply.changed.contains(&target) {
-                Some(true)
+                Some(AppliedOwnership::Written)
+            } else if resume {
+                // Unprovable only where the record carries no evidence —
+                // a committed ledger a crash returned to pending still
+                // knows its apply wrote the file.
+                artifact.applied.or(Some(AppliedOwnership::Unknown))
             } else {
-                artifact.applied.or(if resume { None } else { Some(false) })
+                match artifact.applied {
+                    // The record this call parked said unproven; the
+                    // apply provably did not write this file, so it was
+                    // never ours.
+                    Some(AppliedOwnership::Unknown) if parked_here => {
+                        Some(AppliedOwnership::Unwritten)
+                    }
+                    // Committed or legacy evidence already recorded —
+                    // including a prior install's `Unknown`, whose doubt
+                    // this unchanged apply cannot resolve.
+                    existing => existing,
+                }
             };
         }
         if reinstalled {
+            // A repeat install that actually rewrote targets commits the
+            // upgraded ownership evidence — uninstall must not preserve a
+            // file this run demonstrably wrote.
+            if &ledger != committed.expect("checked") {
+                crate::eval::private_dir(&root.join(LEDGER_DIR)).map_err(|source| {
+                    InstallError::Ledger {
+                        path: ledger_file.clone(),
+                        source,
+                        unrestored: Vec::new(),
+                    }
+                })?;
+                write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&ledger))
+                    .map_err(|source| InstallError::Ledger {
+                        path: ledger_file.clone(),
+                        source,
+                        unrestored: Vec::new(),
+                    })?;
+            }
             // A stray pending record means a previous commit crashed after
             // writing the ledger — clean it up and report idempotent success.
             let _ = remove_confined(root, &pending_relative(&bundle.name));
@@ -907,9 +1011,9 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             });
         }
 
-        if let Err(source) =
+        if let Err(source) = crate::eval::private_dir(&root.join(LEDGER_DIR)).and_then(|()| {
             write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&ledger))
-        {
+        }) {
             // The plan applied but cannot be uninstalled — put the captured
             // originals back rather than leave residue without a record. The
             // pending record stays: it is the crash baseline a retry needs.
@@ -1180,7 +1284,7 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
     let committed_record = record_relative == ledger_relative(name);
     for artifact in &mut ledger.artifacts {
         if committed_record {
-            artifact.applied = artifact.applied.or(Some(true));
+            artifact.applied = artifact.applied.or(Some(AppliedOwnership::Written));
         }
     }
 
@@ -1245,16 +1349,18 @@ fn restore_artifact(
             let applied = with_trailing_newline(&artifact.fragment);
             match (current, artifact.original.as_deref()) {
                 // The install never wrote this file — nothing to undo.
-                _ if artifact.applied == Some(false) => Ok(Outcome::Unchanged),
+                _ if artifact.applied == Some(AppliedOwnership::Unwritten) => {
+                    Ok(Outcome::Unchanged)
+                }
                 (None, _) => Ok(Outcome::Unchanged),
                 // Still exactly what install wrote — safe to revert, but
-                // only when applied ownership is recorded: an unprovable
-                // record (a resumed install that found these bytes already
-                // in place) preserves and reports instead of removing a
-                // file that may be an independent matching write.
+                // only on affirmative ownership: an unprovable record
+                // (a resumed install that found these bytes already in
+                // place, or a legacy record carrying no evidence)
+                // preserves and reports instead of removing a file that
+                // may be an independent matching write.
                 (Some(current), _) if current == applied => match artifact.applied {
-                    None => Ok(Outcome::Conflict),
-                    Some(_) => match artifact.original.as_deref() {
+                    Some(AppliedOwnership::Written) => match artifact.original.as_deref() {
                         Some(original) => write_confined(root, relative, original)
                             .map(|()| Outcome::Restored)
                             .map_err(|error| error.to_string()),
@@ -1262,6 +1368,7 @@ fn restore_artifact(
                             .map(|()| Outcome::Removed)
                             .map_err(|error| error.to_string()),
                     },
+                    _ => Ok(Outcome::Conflict),
                 },
                 // Back at the pre-install bytes already.
                 (Some(current), Some(original)) if current == original => Ok(Outcome::Unchanged),
@@ -1311,8 +1418,8 @@ fn restore_artifact(
             // did — removing recorded contributions now could take
             // host-supplied entries with them, so the document is
             // preserved and reported.
-            if artifact.applied != Some(true) {
-                return Ok(if artifact.applied == Some(false) {
+            if artifact.applied != Some(AppliedOwnership::Written) {
+                return Ok(if artifact.applied == Some(AppliedOwnership::Unwritten) {
                     Outcome::Unchanged
                 } else {
                     Outcome::Conflict
