@@ -13,7 +13,7 @@
 //! `violations` preserve that distinction. The program's reasons remain in
 //! `reasons` either way, so a caller never loses the structured explanation.
 
-use crate::eval::{Decision, Response};
+use crate::eval::{Decision, ForwardTarget, Response};
 use crate::HookEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +40,15 @@ pub struct Verdict {
     pub reasons: Vec<String>,
     /// Evaluation violations, emitter refusals and timeout diagnostics.
     pub violations: Vec<String>,
+    /// Opaque host-resume payloads carried by `defer` rulings, in response
+    /// order. Present even when a stronger verdict outranked the defer —
+    /// the caller may still need the recorded payload.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defers: Vec<Value>,
+    /// External-validator escalations carried by `forward` rulings — the
+    /// targets the host should dispatch, in response order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<ForwardTarget>,
     /// Whether a host contract was emitted on stdout.
     pub emitted: bool,
     /// Whether the invocation's wall-clock budget expired.
@@ -84,6 +93,8 @@ impl Verdict {
             blocked: decision == Decision::Block,
             reasons: rsp.reasons.clone(),
             violations: rsp.violations.clone(),
+            defers: rsp.defers.clone(),
+            forwards: rsp.forwards.clone(),
             emitted,
             timed_out: rsp.timed_out,
             timeout_ms: None,
@@ -120,6 +131,42 @@ mod tests {
         assert!(!verdict.timed_out);
         assert_eq!(verdict.reasons, ["rm -rf is denied"]);
         assert_eq!(verdict.contract.unwrap()["decision"], "block");
+    }
+
+    #[test]
+    fn defer_and_forward_payloads_reach_the_document() {
+        let rsp = Response {
+            decision: Decision::Forward,
+            defers: vec![json!({"resume": "token-9"})],
+            forwards: vec![ForwardTarget {
+                validator: "policy-svc".into(),
+                context: Some(json!({"arg": 1})),
+            }],
+            ..Default::default()
+        };
+        let verdict =
+            Verdict::from_response("devin", HookEvent::PreToolUse, None, "s1", &rsp, true, None);
+        let wire = serde_json::to_value(&verdict).unwrap();
+        assert_eq!(wire["decision"], "forward");
+        assert_eq!(wire["defers"], json!([{"resume": "token-9"}]));
+        assert_eq!(
+            wire["forwards"],
+            json!([{"validator": "policy-svc", "context": {"arg": 1}}])
+        );
+        // Empty payload channels stay absent — the document does not grow
+        // noise for the common approve/block case.
+        let quiet = Verdict::from_response(
+            "devin",
+            HookEvent::PreToolUse,
+            None,
+            "s1",
+            &Response::default(),
+            true,
+            None,
+        );
+        let wire = serde_json::to_value(&quiet).unwrap();
+        assert!(wire.get("defers").is_none());
+        assert!(wire.get("forwards").is_none());
     }
 
     #[test]
@@ -166,6 +213,8 @@ mod tests {
         for (decision, name) in [
             (Decision::None, "none"),
             (Decision::Approve, "approve"),
+            (Decision::Defer, "defer"),
+            (Decision::Forward, "forward"),
             (Decision::Block, "block"),
         ] {
             assert_eq!(serde_json::to_value(decision).unwrap(), name);

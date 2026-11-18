@@ -42,6 +42,18 @@ pub enum Step {
     Block { reason: Text },
     /// Explicitly allow (permission decisions).
     Approve,
+    /// Suspend the pending action. `resume` is an opaque payload the host
+    /// uses to resume it later — the engine evaluates and carries it but
+    /// never interprets it.
+    Defer { resume: Expr },
+    /// Escalate the pending decision to an external validator. `validator`
+    /// evaluates to the validator's target (a command, URI or service name);
+    /// `context` is an optional caller payload handed over verbatim.
+    Forward {
+        validator: Expr,
+        #[serde(default)]
+        context: Option<Expr>,
+    },
     /// Merge a patch into the tool call's input before it runs.
     Rewrite { patch: Map<String, Value> },
     /// Ask the running agent to perform a follow-up instruction.

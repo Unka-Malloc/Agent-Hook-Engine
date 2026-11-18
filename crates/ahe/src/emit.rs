@@ -17,6 +17,15 @@ fn used_kinds(r: &Response) -> Vec<ActionKind> {
     if r.decision == Decision::Approve {
         kinds.push(ActionKind::Approve);
     }
+    // The delivered decision gates the wire slot for its family; outranked
+    // defer/forward payloads are recorded data on the response and verdict,
+    // not a wire claim.
+    if r.decision == Decision::Defer {
+        kinds.push(ActionKind::Defer);
+    }
+    if r.decision == Decision::Forward {
+        kinds.push(ActionKind::Forward);
+    }
     if !r.contexts.is_empty() {
         kinds.push(ActionKind::InjectContext);
     }
@@ -83,9 +92,15 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
     Ok(match caps.family {
         "cursor" => {
             let mut o = Map::new();
+            // Any non-final or refusing verdict halts the loop — not just
+            // Block. Defer/Forward reach here only if a future probe marks
+            // them Partial; the gate refuses them while Unknown.
             o.insert(
                 "continue".into(),
-                Value::from(rsp.decision != Decision::Block),
+                Value::from(!matches!(
+                    rsp.decision,
+                    Decision::Block | Decision::Defer | Decision::Forward
+                )),
             );
             if !contexts.is_empty() {
                 o.insert("additional_context".into(), contexts.join("\n\n").into());
@@ -113,6 +128,11 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                         o.insert("decision".into(), "allow".into());
                     }
                     Decision::None => {}
+                    Decision::Defer | Decision::Forward => {
+                        return Err(vec![
+                            "antigravity PreToolUse carries no suspend/escalate decision".into(),
+                        ]);
+                    }
                 }
                 // Followups ride `contexts` (Partial → folded above); system
                 // is unprobed and refused upstream. Reasons + folded intents.
@@ -153,6 +173,11 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                 }
                 let mut o = Map::new();
                 match rsp.decision {
+                    Decision::Defer | Decision::Forward => {
+                        return Err(vec![
+                            "antigravity Stop carries no suspend/escalate decision".into(),
+                        ]);
+                    }
                     Decision::Block => {
                         o.insert("decision".into(), "continue".into());
                         let mut reason = rsp.reasons.clone();
@@ -181,8 +206,10 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
             // the only context channel on those events. Decisions and
             // overwrite have no channel; unwired events refuse outright.
             HookEvent::UserPromptSubmit | HookEvent::PostAgentResponse => {
-                if rsp.decision == Decision::Approve
-                    || !rsp.patch.is_empty()
+                if matches!(
+                    rsp.decision,
+                    Decision::Approve | Decision::Defer | Decision::Forward
+                ) || !rsp.patch.is_empty()
                     || (ev == HookEvent::UserPromptSubmit && rsp.decision == Decision::Block)
                 {
                     return Err(vec![format!(
@@ -221,6 +248,27 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                 Decision::Approve => {
                     o.insert("decision".into(), "approve".into());
                 }
+                Decision::Defer => {
+                    o.insert("decision".into(), "defer".into());
+                    if !rsp.reasons.is_empty() {
+                        o.insert("reason".into(), rsp.reasons.join("\n").into());
+                    }
+                }
+                // Escalation lowers onto the dialect's `ask` verdict; the
+                // validator identity rides the reason channel and the
+                // structured hso slot for read-back parity.
+                Decision::Forward => {
+                    o.insert("decision".into(), "ask".into());
+                    let mut reason = rsp.reasons.clone();
+                    reason.extend(
+                        rsp.forwards
+                            .iter()
+                            .map(|f| format!("[forward] {}", f.validator)),
+                    );
+                    if !reason.is_empty() {
+                        o.insert("reason".into(), reason.join("\n").into());
+                    }
+                }
                 Decision::None => {}
             }
             if !rsp.system.is_empty() && !system_as_context {
@@ -238,6 +286,17 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
             }
             if !rsp.patch.is_empty() {
                 hso.insert("updatedInput".into(), Value::Object(rsp.patch.clone()));
+            }
+            if !rsp.defers.is_empty() {
+                let resume = if rsp.defers.len() == 1 {
+                    rsp.defers[0].clone()
+                } else {
+                    Value::Array(rsp.defers.clone())
+                };
+                hso.insert("resume".into(), resume);
+            }
+            if let Some(first) = rsp.forwards.first() {
+                hso.insert("validator".into(), first.validator.clone().into());
             }
             o.insert("hookSpecificOutput".into(), Value::Object(hso));
             Value::Object(o)
@@ -449,6 +508,77 @@ mod tests {
         ] {
             assert!(emit("antigravity", HookEvent::Stop, &r).is_err());
         }
+    }
+
+    #[test]
+    fn forward_lowers_onto_claude_ask_with_the_validator_named() {
+        // Claude's documented escalation verdict is `ask` — the validator
+        // identity rides the reason channel and the structured hso slot so
+        // a child contract reading it back keeps the target.
+        let r = rsp(|r| {
+            r.decision = Decision::Forward;
+            r.reasons.push("needs review".into());
+            r.forwards.push(crate::eval::ForwardTarget {
+                validator: "policy-svc".into(),
+                context: None,
+            });
+        });
+        let out = emit("claude", HookEvent::PermissionRequest, &r).unwrap();
+        assert_eq!(out["decision"], "ask");
+        let reason = out["reason"].as_str().unwrap();
+        assert!(reason.contains("needs review"));
+        assert!(reason.contains("[forward] policy-svc"));
+        assert_eq!(out["hookSpecificOutput"]["validator"], "policy-svc");
+    }
+
+    #[test]
+    fn defer_and_forward_refuse_where_the_matrix_cannot_vouch() {
+        // Unprobed (cursor/devin) and closed-domain (antigravity/dsh)
+        // harnesses must refuse — never emit a made-up verdict spelling.
+        for r in [
+            rsp(|r| {
+                r.decision = Decision::Defer;
+                r.defers.push(json!({"t": 1}));
+            }),
+            rsp(|r| {
+                r.decision = Decision::Forward;
+                r.forwards.push(crate::eval::ForwardTarget {
+                    validator: "v".into(),
+                    context: None,
+                });
+            }),
+        ] {
+            for (harness, ev) in [
+                ("devin", HookEvent::PreToolUse),
+                ("cursor", HookEvent::PreToolUse),
+                ("antigravity", HookEvent::PreToolUse),
+                ("dsh", HookEvent::PreToolUse),
+            ] {
+                assert!(
+                    emit(harness, ev, &r).is_err(),
+                    "{harness} must refuse {:?}",
+                    r.decision
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outranked_defer_payloads_do_not_gate_a_block() {
+        // A recorded defer loses the join to block; the delivered verdict is
+        // block — carriable on devin — so emission succeeds and the recorded
+        // resume payload rides hso for the caller that reads it.
+        let r = rsp(|r| {
+            r.decision = Decision::Block;
+            r.reasons.push("denied".into());
+            r.defers.push(json!({"resume": "later"}));
+        });
+        let out = emit("devin", HookEvent::PreToolUse, &r).unwrap();
+        assert_eq!(out["decision"], "block");
+        assert_eq!(
+            out["hookSpecificOutput"]["resume"],
+            json!({"resume": "later"})
+        );
     }
 
     #[test]

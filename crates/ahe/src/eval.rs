@@ -29,14 +29,31 @@ pub struct State {
     pub fired: BTreeSet<String>,
 }
 
-/// Join order is significant: `Block` outranks `Approve`.
+/// Join order is significant: `Block` outranks `Forward`, which outranks
+/// `Defer`, which outranks `Approve`. Deny stays absorbing; an external
+/// escalation outranks a local suspension because the validator can still
+/// deny, and either non-final verdict outranks an explicit permit.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     #[default]
     None,
     Approve,
+    /// Suspend the pending action; resume payloads ride [`Response::defers`].
+    Defer,
+    /// Escalate to an external validator; targets ride [`Response::forwards`].
+    Forward,
     Block,
+}
+
+/// One external-validator escalation — a `forward` ruling's target. The
+/// validator string is opaque to AHE (a command, URI or service name);
+/// `context` is the caller's payload handed to that validator verbatim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForwardTarget {
+    pub validator: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
 }
 
 /// The response monoid `(Rsp, ⊕, ∅)` — merge is associative, `∅` the
@@ -57,6 +74,14 @@ pub struct Response {
     pub violations: Vec<String>,
     /// Host-facing user messages (`systemMessage` family).
     pub system: Vec<String>,
+    /// Opaque host-resume payloads contributed by `defer` rulings, in step
+    /// order. The engine carries them verbatim; the host interprets them on
+    /// resumption. A payload stays recorded even when a stronger verdict
+    /// outranks the defer that produced it.
+    pub defers: Vec<Value>,
+    /// External-validator escalations contributed by `forward` rulings, in
+    /// step order — returned intents, like spawns: the host dispatches them.
+    pub forwards: Vec<ForwardTarget>,
     /// Raw stdout JSON of a `run` child — transient carrier for `capture`
     /// mode; not part of the monoid (merge ignores it).
     pub captured: Option<Value>,
@@ -79,6 +104,8 @@ impl Response {
         self.journal.extend(o.journal);
         self.violations.extend(o.violations);
         self.system.extend(o.system);
+        self.defers.extend(o.defers);
+        self.forwards.extend(o.forwards);
         self.timed_out |= o.timed_out;
         self
     }
@@ -91,13 +118,15 @@ impl Decision {
         match self {
             Decision::None => "none",
             Decision::Approve => "approve",
+            Decision::Defer => "defer",
+            Decision::Forward => "forward",
             Decision::Block => "block",
         }
     }
 }
 
 /// JSON truthiness: `null` and `false` are false; everything else true.
-fn truthy(v: &Value) -> bool {
+pub(crate) fn truthy(v: &Value) -> bool {
     !matches!(v, Value::Null | Value::Bool(false))
 }
 
@@ -133,7 +162,7 @@ fn camel(s: &str) -> String {
 }
 
 /// Dotted-path lookup; `camelCase`/`snake_case` name variants coalesce.
-fn lookup<'a>(mut v: &'a Value, path: &str) -> Option<&'a Value> {
+pub(crate) fn lookup<'a>(mut v: &'a Value, path: &str) -> Option<&'a Value> {
     for seg in path.split('.') {
         let obj = v.as_object()?;
         v = obj
@@ -418,6 +447,10 @@ fn from_contract(v: &Value, violations: &mut Vec<String>) -> Response {
         // Only an explicit grant promotes — a bare `continue: true` is a
         // neutral "keep going", not an approval (cursor-family field).
         Some("approve") | Some("allow") => r.decision = Decision::Approve,
+        Some("defer") => r.decision = Decision::Defer,
+        // `ask` is the claude-family spelling of escalation; emit writes
+        // `escalate`/`forward` spellings for contracts that carry them.
+        Some("forward") | Some("escalate") | Some("ask") => r.decision = Decision::Forward,
         // antigravity Stop: "continue" blocks the stop; "stop" is the host
         // default and contributes nothing.
         Some("continue") => r.decision = Decision::Block,
@@ -453,6 +486,25 @@ fn from_contract(v: &Value, violations: &mut Vec<String>) -> Response {
         if let Some(Value::Object(p)) = h.get("updatedInput") {
             r.patch.extend(p.clone());
         }
+        if let Some(resume) = h.get("resume") {
+            r.defers.push(resume.clone());
+        }
+        if let Some(validator) = h.get("validator").and_then(Value::as_str) {
+            r.forwards.push(ForwardTarget {
+                validator: validator.into(),
+                context: h.get("context").cloned(),
+            });
+        }
+    }
+    // Defer/forward payloads at the top level — the flat contract families.
+    if let Some(resume) = v.get("resume") {
+        r.defers.push(resume.clone());
+    }
+    if let Some(validator) = v.get("validator").and_then(Value::as_str) {
+        r.forwards.push(ForwardTarget {
+            validator: validator.into(),
+            context: v.get("context").cloned(),
+        });
     }
     // antigravity family — the keys emit() produces for that host.
     if let Some(Value::Object(o)) = v.get("overwrite") {
@@ -652,7 +704,12 @@ fn argv_of(item: &crate::model::ArgvItem, p: &Value, s: &State, v: &mut Vec<Stri
     }
 }
 
-fn eval_text(t: &crate::model::Text, p: &Value, s: &State, v: &mut Vec<String>) -> String {
+pub(crate) fn eval_text(
+    t: &crate::model::Text,
+    p: &Value,
+    s: &State,
+    v: &mut Vec<String>,
+) -> String {
     match t {
         crate::model::Text::Lit(t) => t.clone(),
         crate::model::Text::Expr(e) => match eval(e, p, s, v) {
@@ -703,6 +760,23 @@ fn exec_steps(
                     .push(eval_text(reason, p, s, &mut rsp.violations));
             }
             Step::Approve => rsp.decision = rsp.decision.max(Decision::Approve),
+            Step::Defer { resume } => {
+                rsp.decision = rsp.decision.max(Decision::Defer);
+                let payload = eval(resume, p, s, &mut rsp.violations);
+                rsp.defers.push(payload);
+            }
+            Step::Forward { validator, context } => {
+                rsp.decision = rsp.decision.max(Decision::Forward);
+                let target = match eval(validator, p, s, &mut rsp.violations) {
+                    Value::String(t) => t,
+                    other => other.to_string(),
+                };
+                let context = context.as_ref().map(|c| eval(c, p, s, &mut rsp.violations));
+                rsp.forwards.push(ForwardTarget {
+                    validator: target,
+                    context,
+                });
+            }
             Step::Rewrite { patch } => rsp.patch.extend(patch.clone()),
             Step::Followup { text } => {
                 let t = eval_text(text, p, s, &mut rsp.violations);
@@ -910,10 +984,109 @@ mod tests {
             &mut v,
         );
         assert_eq!(r.decision, Decision::Block);
-        // Known-but-unmapped values surface on the violations channel.
-        let r = from_contract(&json!({"decision": "ask"}), &mut v);
+        // The four verdict families read back: ask is the claude-dialect
+        // escalation, defer carries its opaque resume payload.
+        let r = from_contract(
+            &json!({"decision": "ask", "hookSpecificOutput": {"validator": "policy-svc"}}),
+            &mut v,
+        );
+        assert_eq!(r.decision, Decision::Forward);
+        assert_eq!(r.forwards[0].validator, "policy-svc");
+        let r = from_contract(
+            &json!({"decision": "defer", "resume": {"token": 7}}),
+            &mut v,
+        );
+        assert_eq!(r.decision, Decision::Defer);
+        assert_eq!(r.defers, [json!({"token": 7})]);
+        // Genuinely unmapped values still surface on the violations channel.
+        let r = from_contract(&json!({"decision": "pause"}), &mut v);
         assert_eq!(r.decision, Decision::None);
-        assert!(v.iter().any(|s| s.contains("ask")));
+        assert!(v.iter().any(|s| s.contains("pause")));
+    }
+
+    #[test]
+    fn defer_and_forward_carry_their_opaque_payloads() {
+        let p = prog(vec![
+            Step::Defer {
+                resume: Expr::Obj {
+                    fields: std::collections::BTreeMap::from_iter([(
+                        "tool".into(),
+                        Expr::Payload {
+                            path: "tool_name".into(),
+                        },
+                    )]),
+                },
+            },
+            Step::Forward {
+                validator: Expr::Lit {
+                    v: json!("policy-svc"),
+                },
+                context: Some(Expr::Payload {
+                    path: "tool_input".into(),
+                }),
+            },
+        ]);
+        let mut s = State::default();
+        let r = run_program(
+            &p,
+            HookEvent::Stop,
+            &json!({"tool_name": "deploy", "tool_input": {"env": "prod"}}),
+            &mut s,
+        );
+        // forward outranks defer on the join chain; both payloads survive.
+        assert_eq!(r.decision, Decision::Forward);
+        assert_eq!(r.defers, [json!({"tool": "deploy"})]);
+        assert_eq!(
+            r.forwards,
+            [ForwardTarget {
+                validator: "policy-svc".into(),
+                context: Some(json!({"env": "prod"})),
+            }]
+        );
+    }
+
+    #[test]
+    fn the_decision_join_chain_orders_the_four_families() {
+        // none < approve < defer < forward < block — deny stays absorbing,
+        // escalation outranks suspension, either beats a bare permit.
+        let defer = || Response {
+            decision: Decision::Defer,
+            ..Default::default()
+        };
+        let forward = || Response {
+            decision: Decision::Forward,
+            ..Default::default()
+        };
+        let block = || Response {
+            decision: Decision::Block,
+            ..Default::default()
+        };
+        let approve = || Response {
+            decision: Decision::Approve,
+            ..Default::default()
+        };
+        assert_eq!(approve().merge(defer()).decision, Decision::Defer);
+        assert_eq!(defer().merge(forward()).decision, Decision::Forward);
+        assert_eq!(forward().merge(block()).decision, Decision::Block);
+        assert_eq!(block().merge(defer()).decision, Decision::Block);
+        // Recorded payloads concatenate under the join regardless of who
+        // won the decision — an outranked defer still keeps its resume data.
+        let merged = Response {
+            decision: Decision::Defer,
+            defers: vec![json!("r1")],
+            ..Default::default()
+        }
+        .merge(Response {
+            decision: Decision::Forward,
+            forwards: vec![ForwardTarget {
+                validator: "v".into(),
+                context: None,
+            }],
+            ..Default::default()
+        });
+        assert_eq!(merged.decision, Decision::Forward);
+        assert_eq!(merged.defers, [json!("r1")]);
+        assert_eq!(merged.forwards.len(), 1);
     }
 
     #[test]

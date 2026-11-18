@@ -74,8 +74,18 @@ custody; the host must authorize the program and its declared commands.
 ```sh
 ahe run --program program.json --harness devin --event stop \
     --state-dir state [--timeout-ms 5000] [--verdict verdict.json] \
-    < event.json
+    [--scopes scopes.json] < event.json
 ```
+
+`--scopes FILE` mounts caller-declared scope rules (`{"rules": [...]}` —
+see `dsl-design.md` §8): each rule conjoins a `tool` regex, a `path` field
+regex, and an arbitrary `args` expression into one of the four verdict
+families (`allow`/`deny`/`defer`/`forward`), with an optional
+`on_unevaluable` degradation verdict for predicates that cannot be
+evaluated. Scope rulings join the program's response before emission, so a
+mounted deny still blocks an approving program; an unparseable scopes file
+is an invocation error (exit 2). Whether a harness can evaluate a
+dimension at all is declared per host in `caps::HarnessCaps::scope`.
 
 One process handles one lifecycle event: the program JSON on disk, the
 event payload on stdin, the harness's hook contract on stdout. It is not a
@@ -104,10 +114,12 @@ and is written for an accepted emission, an emitter refusal and a timeout:
 | --- | --- |
 | `schema` | `ahe.verdict.v1` discriminator |
 | `harness`, `event`, `session`, `program` | the invocation identity |
-| `decision` | what reached the host: `block`, `approve` or `none` |
+| `decision` | what reached the host: `block`, `approve`, `defer`, `forward` or `none` |
 | `blocked` | `decision == block` |
 | `reasons` | the program's structured reasons, in order |
 | `violations` | evaluation violations, emitter refusals, timeout diagnostics |
+| `defers` | opaque host-resume payloads from `defer` rulings (omitted when empty) |
+| `forwards` | external validator targets from `forward` rulings (omitted when empty) |
 | `emitted` | whether a host contract was written to stdout |
 | `timed_out` | whether the invocation budget expired |
 | `timeout_ms` | the requested budget, when one was given |

@@ -49,6 +49,7 @@ matcher    = string ;                        (* regex; tool events only *)
 
 step       = "{" '"op"' ":" step-tag "," step-body "}" ;
 step-tag   = '"inject"' | '"system_message"' | '"block"' | '"approve"'
+           | '"defer"' | '"forward"'
            | '"rewrite"' | '"followup"' | '"spawn"' | '"run"'
            | '"journal"' | '"checkpoint_set"'
            | '"counter_add"' | '"counter_set"' | '"list_push"'
@@ -56,6 +57,9 @@ step-tag   = '"inject"' | '"system_message"' | '"block"' | '"approve"'
 step-body  = '"text"'   ":" text                             (* inject, system_message, followup *)
            | '"reason"' ":" text                             (* block   *)
            |                                                   (* approve *)
+           | '"resume"' ":" expr                              (* defer   *)
+           | '"validator"' ":" expr
+               [ "," '"context"' ":" expr ]                   (* forward *)
            | '"patch"'  ":" object                           (* rewrite *)
            | '"argv"'   ":" argv-list                        (* spawn   *)
            | '"argv"'   ":" argv-list [ "," '"timeout_ms"' ":" number ]
@@ -125,8 +129,14 @@ Ty   ::= Null | Bool | Num | Str | Arr | Obj | Json        (Json ⊇ all; the
          clock t, run-child outputs C
 Σ    ::= (Ckpt : Key → Val, Ctr : Key → Int, List : Key → Val*, Fired : Set<Key>)
 Rsp  ::= host response record — the merge monoid carrier:
-         decision ∈ {∅, approve, block} (join = max, block top)
+         decision ∈ {∅, approve, defer, forward, block}
+              (join = max on that chain, block top — four verdict
+              families: allow, deny, suspend, escalate)
          reasons, contexts, followups, system : Str*   (concat)
+         defers : Val*                                  (opaque resume
+              payloads — concatenated even when outranked)
+         forwards : (Str × Val?)*                       (validator target
+              + optional caller context — returned intents)
          patch : Obj                                    (shallow merge)
          spawns : (Str*)* , journal : (Str × Obj)*       (intents)
          violations : Str*                               (observable ⊥)
@@ -186,9 +196,9 @@ Step well-formedness `e; Γ ⊢ s` under fired event `e` — legality relation
 e;Γ ⊢ rewrite o           ------------- S-Approve
                           e;Γ ⊢ approve
 
-e ∈ block-legal events (§6)
---------------- S-Block
-e;Γ ⊢ block r
+e ∈ verdict-legal events (§6)
+--------------- S-Verdict
+e;Γ ⊢ block r | defer x | forward v [c]
 
 Γ ⊢ c : Bool|Json   e;Γ ⊢ sᵢ (∀i)        e;Γ ⊢ sᵢ (∀i)
 ----------------------------- S-When     --------------- S-Once
@@ -234,7 +244,13 @@ run argv timeout_ms capture:
   capture k     : stdout parses as plain JSON → Ckpt[k]; prose output stores
                   the raw string under k (extraction is the program's job)
 
-Decision join: ∅ < approve < block — block is absorbing.
+Decision join: ∅ < approve < defer < forward < block — block stays
+absorbing. Escalation outranks suspension because the external validator
+can still deny; either non-final verdict outranks an explicit permit.
+A `defer` contributes its evaluated `resume` payload to `defers` and a
+`forward` contributes `(validator, context?)` to `forwards` — recorded
+payloads concatenate under the join even when a stronger verdict wins the
+decision, so the verdict document keeps them for the host to act on.
 Merge ⊕: fieldwise — decision by max, all list fields concatenated in order,
 patch shallow object merge; `captured` is transient plumbing, not in Rsp.
 `timed_out` is a boolean OR in ⊕: once any branch hits the invocation
@@ -267,8 +283,9 @@ harness; required only by `once`. State files are written write-tmp-rename,
 so a crashed invocation leaves Σ atomic.
 
 **Lemma 1 (merge monoid).** `(Rsp, ⊕, ∅)` is a monoid. *Proof.* Fieldwise:
-`decision` joins by `max` on the chain ∅ < approve < block — associative,
-identity ∅; `reasons/contexts/followups/system/spawns/journal/violations`
+`decision` joins by `max` on the chain ∅ < approve < defer < forward <
+block — associative, identity ∅; `reasons/contexts/followups/system/spawns/
+journal/violations/defers/forwards`
 concatenate — associative, identity `[]`; `patch` shallow-merges —
 associative, identity `{}`; `timed_out` is boolean OR — associative,
 identity `false`. `captured` is excluded by definition. ∎
@@ -343,7 +360,7 @@ the context channel). ∎
 |---|---|
 | `rewrite` | pre_tool_use, pre_shell_exec, pre_mcp_exec |
 | `approve` | permission_request, pre_tool_use, pre_shell_exec, pre_mcp_exec |
-| `block` | pre/post_tool_use(+failure), permission_request, stop(+failure), pre_shell_exec, pre_mcp_exec, post_agent_response |
+| `block`, `defer`, `forward` | pre/post_tool_use(+failure), permission_request, stop(+failure), pre_shell_exec, pre_mcp_exec, post_agent_response |
 | `inject`, `system_message`, `followup`, `journal`, `spawn`, `run`, `checkpoint_set`, `counter_add`, `counter_set`, `list_push`, `when`, `once` | all |
 
 `matcher` may appear only on tool events (`pre_tool_use`, `post_tool_use`,
@@ -397,3 +414,43 @@ The audit is offline and deterministic — no host probing at test time. When
 a host ships a hook change, update the row and its `reviewed` date in the
 same change; the test suite fails until `caps`, `install::harnesses` and the
 sheet agree again.
+
+## 8. Mounted scope rules (orthogonal mechanism)
+
+A hook *program* is the general mechanism; `scope` is the narrower gate a
+caller mounts alongside or instead of one. The engine carries no business
+policy — a rule is data the caller supplies:
+
+```text
+scope_rule ::= { name : Str,
+                 tool?  : Regex,                    (* over payload.tool_name *)
+                 path?  : { field : DottedPath,     (* e.g. tool_input.file_path *)
+                            re : Regex },
+                 args?  : Expr,                     (* arbitrary predicate —
+                            the same expression language as the DSL *)
+                 verdict        : scope_verdict,
+                 on_unevaluable : scope_verdict? }  (* caller's own
+                                                       degradation rule *)
+
+scope_verdict ::= {op: allow} | {op: deny, reason : Text}
+                | {op: defer, resume : Expr}
+                | {op: forward, validator : Expr, context? : Expr}
+```
+
+Declared predicates conjoin. Each evaluates three-valued — holds, misses,
+or *unevaluable* (a missing `tool_name`, an absent path field, an ill-typed
+`args` expression). A definite miss settles the conjunction: the rule
+abstains and `on_unevaluable` does not fire — degradation answers
+*unknown*, never *false*. When no predicate misses but one is unevaluable,
+the rule contributes its declared `on_unevaluable` verdict (or abstains
+when none is declared) and records the unevaluable dimension in
+`violations`. A matched rule contributes its `scope_verdict` to the shared
+`Rsp` — the four verdict families above, so scope rulings join the same
+monoid and `emit`'s fail-closed gate applies unchanged.
+
+Whether a dimension can even be evaluated is a per-harness fact, declared —
+not implied — by `HarnessCaps::scope` (`ScopeCaps{tool, args}`): a harness
+with no tool-gating surface declares `Unsupported` explicitly rather than
+letting the caller discover it at invocation time; an unprobed payload
+shape stays `Unknown`, never conflated with deficiency. The CLI mounts the
+same rule set through `--scopes FILE`.

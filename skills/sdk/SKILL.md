@@ -30,6 +30,9 @@ let verdict = ahe::verdict::Verdict::from_response(
     harness, event, Some(path), session, &response, true, Some(contract.clone()));
 let matrix = ahe::caps::capabilities(harness);
 let installation = ahe::install::adapt(&surface, &hooks);
+// Mounted caller scope rules fold into the same response:
+// let gate = ahe::scope::Scope::from_json(&rules_doc)?;
+// let response = response.merge(gate.evaluate(&payload, &state));
 ```
 
 The host supplies the document, event, payload and mutable State, and persists State when needed. See crates/ahe/examples/sdk.rs for a complete runnable fixture. Installation declarations and runtime DSL programs have separate wire contracts; installation support is not proof of runtime action support.

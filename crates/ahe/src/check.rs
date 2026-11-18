@@ -78,7 +78,9 @@ fn legal(event: HookEvent, op: &'static str) -> bool {
             event,
             E::PermissionRequest | E::PreToolUse | E::PreShellExec | E::PreMcpExec
         ),
-        "block" => matches!(
+        // The verdict steps share one legality set: wherever a pending
+        // action may be refused it may also be suspended or escalated.
+        "block" | "defer" | "forward" => matches!(
             event,
             E::PreToolUse
                 | E::PostToolUse
@@ -260,6 +262,24 @@ fn check_steps(steps: &[Step], event: HookEvent, errs: &mut Vec<CheckError>) {
             Step::Block { .. } if !legal(event, "block") => {
                 errs.push(CheckError::IllegalStep { event, op: "block" })
             }
+            Step::Defer { .. } if !legal(event, "defer") => {
+                errs.push(CheckError::IllegalStep { event, op: "defer" })
+            }
+            Step::Forward { .. } if !legal(event, "forward") => {
+                errs.push(CheckError::IllegalStep {
+                    event,
+                    op: "forward",
+                })
+            }
+            Step::Defer { resume } => {
+                ty(resume, errs);
+            }
+            Step::Forward { validator, context } => {
+                ty(validator, errs);
+                if let Some(context) = context {
+                    ty(context, errs);
+                }
+            }
             Step::When { cond, then } => {
                 if !matches!(ty(cond, errs), Ty::Bool | Ty::Json) {
                     errs.push(CheckError::IllTyped("when: cond is not Bool/Json"));
@@ -363,6 +383,46 @@ mod tests {
             assert!(errs.is_empty(), "approve must be legal on {event:?}");
         }
         let errs = check_program(&program(HookEvent::Stop, vec![Step::Approve], None));
+        assert!(matches!(errs[0], CheckError::IllegalStep { .. }));
+        // Defer and forward share block's legality set — wherever a pending
+        // action can be refused it can be suspended or escalated.
+        for event in [
+            HookEvent::PreToolUse,
+            HookEvent::PermissionRequest,
+            HookEvent::Stop,
+            HookEvent::PostAgentResponse,
+        ] {
+            let errs = check_program(&program(
+                event,
+                vec![
+                    Step::Defer {
+                        resume: Expr::Lit { v: json!(null) },
+                    },
+                    Step::Forward {
+                        validator: Expr::Lit { v: json!("v") },
+                        context: None,
+                    },
+                ],
+                None,
+            ));
+            assert!(errs.is_empty(), "verdict steps must be legal on {event:?}");
+        }
+        let errs = check_program(&program(
+            HookEvent::SessionStart,
+            vec![Step::Defer {
+                resume: Expr::Lit { v: json!(null) },
+            }],
+            None,
+        ));
+        assert!(matches!(errs[0], CheckError::IllegalStep { .. }));
+        let errs = check_program(&program(
+            HookEvent::SessionStart,
+            vec![Step::Forward {
+                validator: Expr::Lit { v: json!("v") },
+                context: None,
+            }],
+            None,
+        ));
         assert!(matches!(errs[0], CheckError::IllegalStep { .. }));
         let errs = check_program(&program(HookEvent::Stop, vec![], Some(".*")));
         assert!(matches!(errs[0], CheckError::MatcherOnNonTool(_)));

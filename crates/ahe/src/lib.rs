@@ -17,6 +17,7 @@ pub mod eval;
 pub mod freshness;
 pub mod install;
 pub mod model;
+pub mod scope;
 pub mod verdict;
 
 use serde::{Deserialize, Serialize};
@@ -157,6 +158,10 @@ pub enum ActionKind {
     InjectContext,
     Block,
     Approve,
+    /// Suspend-with-resume verdict (`defer` step / scope ruling).
+    Defer,
+    /// External-validator escalation verdict (`forward` step / scope ruling).
+    Forward,
     RewriteInput,
     Spawn,
     Journal,

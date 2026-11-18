@@ -24,6 +24,21 @@ pub struct HarnessCaps {
     /// Payload fields beyond the common envelope this harness is known to
     /// send (e.g. Devin's per-turn `prompt_id`, Claude's `transcript_path`).
     pub payload_fields: &'static [&'static str],
+    /// The fine-grained interception declaration — which scope dimensions a
+    /// caller-mounted rule engine can evaluate on this harness. A harness
+    /// that cannot gate tool calls at all declares `tool: Unsupported`
+    /// explicitly rather than leaving the caller to discover it.
+    pub scope: ScopeCaps,
+}
+
+/// Which predicate dimensions a scope-check engine can evaluate on this
+/// harness. `tool` asks whether a tool-gating event fires with an
+/// identifiable `tool_name`; `args` asks whether the payload carries tool
+/// arguments deep enough for path/argument predicates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopeCaps {
+    pub tool: Support,
+    pub args: Support,
 }
 
 impl HarnessCaps {
@@ -70,6 +85,8 @@ const DEVIN_ACTIONS: &[(ActionKind, Support)] = &[
     (ActionKind::InjectContext, S),  // additionalContext
     (ActionKind::Block, S),          // decision:block + reason
     (ActionKind::Approve, S),        // decision:approve
+    (ActionKind::Defer, U),          // no observed suspend contract
+    (ActionKind::Forward, U),        // no observed escalation contract
     (ActionKind::RewriteInput, S),   // updatedInput merge
     (ActionKind::SystemMessage, S),  // systemMessage channel
     (ActionKind::Followup, Partial), // block+reason is the only channel
@@ -99,6 +116,10 @@ const CLAUDE_ACTIONS: &[(ActionKind, Support)] = &[
     (ActionKind::InjectContext, S),
     (ActionKind::Block, S),
     (ActionKind::Approve, S),
+    (ActionKind::Defer, U), // no observed suspend contract
+    // decision:ask is the documented third permission verdict — the native
+    // escalation primitive forward lowers onto.
+    (ActionKind::Forward, S),
     (ActionKind::RewriteInput, U),
     (ActionKind::SystemMessage, S), // documented systemMessage field
     (ActionKind::Followup, Partial),
@@ -121,6 +142,8 @@ const CODEX_ACTIONS: &[(ActionKind, Support)] = &[
     (ActionKind::InjectContext, S), // additionalContextLimit field exists
     (ActionKind::Block, S),         // decision:block contract
     (ActionKind::Approve, U),
+    (ActionKind::Defer, U),
+    (ActionKind::Forward, U),
     (ActionKind::RewriteInput, U),
     (ActionKind::SystemMessage, S),
     (ActionKind::Followup, Partial),
@@ -145,6 +168,8 @@ const CURSOR_ACTIONS: &[(ActionKind, Support)] = &[
     (ActionKind::InjectContext, S), // additional_context
     (ActionKind::Followup, S),      // followup_message / agent_message
     (ActionKind::Block, S),         // continue:false halts the loop
+    (ActionKind::Defer, U),
+    (ActionKind::Forward, U),
     (ActionKind::RewriteInput, U),
     (ActionKind::SystemMessage, Partial), // no user channel — folds into contexts
 ];
@@ -163,6 +188,8 @@ const KIMI_EVENTS: &[(HookEvent, Support)] = &[
 const KIMI_ACTIONS: &[(ActionKind, Support)] = &[
     (ActionKind::InjectContext, U),
     (ActionKind::Block, Partial), // same family as Codex/Claude per contract
+    (ActionKind::Defer, U),
+    (ActionKind::Forward, U),
     (ActionKind::SystemMessage, S),
     (ActionKind::Followup, Partial),
 ];
@@ -181,6 +208,8 @@ const OPENCODE_EVENTS: &[(HookEvent, Support)] = &[
 const OPENCODE_ACTIONS: &[(ActionKind, Support)] = &[
     (ActionKind::Followup, S), // session.prompt API → followup_message field
     (ActionKind::InjectContext, S),
+    (ActionKind::Defer, U),
+    (ActionKind::Forward, U),
 ];
 
 // Antigravity: probed — hooks.json at ~/.gemini/config/hooks.json wires all
@@ -209,6 +238,10 @@ const ANTIGRAVITY_ACTIONS: &[(ActionKind, Support)] = &[
     // elsewhere it refuses. Authors who need approval to be *visible* must
     // not rely on this event carrying it.
     (ActionKind::Approve, S),
+    // The documented decision domain is closed ({allow, deny, continue,
+    // stop}): suspend/escalate have no wire slot — Unsupported, not unprobed.
+    (ActionKind::Defer, X),
+    (ActionKind::Forward, X),
     (ActionKind::RewriteInput, S), // PreToolUse overwrite shallow merge
     (ActionKind::Followup, Partial),
 ];
@@ -260,6 +293,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             // the family default PostCompact.
             event_names: &[(HookEvent::PostCompaction, "PostCompaction")],
             payload_fields: &["prompt_id"],
+            scope: ScopeCaps { tool: S, args: S },
         },
         "claude" => HarnessCaps {
             family: "generic",
@@ -267,6 +301,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             actions: CLAUDE_ACTIONS,
             event_names: &[],
             payload_fields: &["transcript_path", "stop_hook_active"],
+            scope: ScopeCaps { tool: S, args: S },
         },
         "codex" => HarnessCaps {
             family: "generic",
@@ -274,6 +309,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             actions: CODEX_ACTIONS,
             event_names: &[],
             payload_fields: &["source"],
+            scope: ScopeCaps { tool: S, args: S },
         },
         "cursor" => HarnessCaps {
             family: "cursor",
@@ -281,6 +317,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             actions: CURSOR_ACTIONS,
             event_names: &[],
             payload_fields: &[],
+            scope: ScopeCaps { tool: S, args: S },
         },
         "kimi" => HarnessCaps {
             family: "generic",
@@ -288,13 +325,17 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             actions: KIMI_ACTIONS,
             event_names: &[],
             payload_fields: &[],
+            scope: ScopeCaps { tool: S, args: S },
         },
         "opencode" => HarnessCaps {
             family: "generic",
             events: OPENCODE_EVENTS,
             actions: OPENCODE_ACTIONS,
             event_names: &[],
+            // Plugin tool-event payloads are unprobed, so both scope
+            // dimensions stay Unknown rather than guessed.
             payload_fields: &[],
+            scope: ScopeCaps { tool: U, args: U },
         },
         "antigravity" => HarnessCaps {
             family: "antigravity",
@@ -302,6 +343,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             actions: ANTIGRAVITY_ACTIONS,
             event_names: &[],
             payload_fields: &["invocationNum", "artifactDirectoryPath"],
+            scope: ScopeCaps { tool: S, args: S },
         },
         "dsh" => HarnessCaps {
             family: "generic",
@@ -309,6 +351,9 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             actions: &[],
             event_names: &[],
             payload_fields: &[],
+            // No hook surface at all: the capability declaration says so
+            // explicitly instead of implying deficiency by absence.
+            scope: ScopeCaps { tool: X, args: X },
         },
         "commandcode" => HarnessCaps {
             family: "generic",
@@ -316,6 +361,9 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             actions: &[],
             event_names: &[],
             payload_fields: &[],
+            // PreToolUse fires but the payload's tool_name/argument shape
+            // has not been probed on this host.
+            scope: ScopeCaps { tool: U, args: U },
         },
         _ => return None,
     })
@@ -393,6 +441,51 @@ mod tests {
         assert_eq!(event("commandcode", HookEvent::UserPromptSubmit), U);
         // dsh, unlike commandcode, still has no observed surface.
         assert_eq!(event("dsh", HookEvent::Stop), X);
+    }
+
+    #[test]
+    fn scope_capability_is_declared_not_implied() {
+        // The fine-grained-interception declaration is an explicit record
+        // per harness — a host with no tool surface says so, not merely
+        // fails to appear.
+        for (harness, tool, args) in [
+            ("devin", S, S),
+            ("claude", S, S),
+            ("codex", S, S),
+            ("cursor", S, S),
+            ("kimi", S, S),
+            ("opencode", U, U),
+            ("antigravity", S, S),
+            ("dsh", X, X),
+            ("commandcode", U, U),
+        ] {
+            let caps = capabilities(harness).expect(harness);
+            assert_eq!(
+                caps.scope,
+                ScopeCaps { tool, args },
+                "{harness} scope declaration"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_family_support_is_per_harness_truth() {
+        // Claude's documented `ask` is the one observed escalation channel;
+        // every unprobed host stays Unknown, and antigravity's closed
+        // decision domain records Unsupported rather than pretending.
+        fn action(h: &str, k: ActionKind) -> Support {
+            capabilities(h)
+                .and_then(|c| c.actions.iter().find(|(a, _)| *a == k).map(|(_, s)| *s))
+                .unwrap_or(U)
+        }
+        assert_eq!(action("claude", ActionKind::Forward), S);
+        assert_eq!(action("claude", ActionKind::Defer), U);
+        for h in ["devin", "codex", "cursor", "kimi", "opencode"] {
+            assert_eq!(action(h, ActionKind::Forward), U, "{h} forward");
+            assert_eq!(action(h, ActionKind::Defer), U, "{h} defer");
+        }
+        assert_eq!(action("antigravity", ActionKind::Defer), X);
+        assert_eq!(action("antigravity", ActionKind::Forward), X);
     }
 
     #[test]

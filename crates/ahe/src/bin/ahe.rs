@@ -1,7 +1,7 @@
 //! ahe CLI — one invocation = one lifecycle event.
 //!
 //!   ahe run --program P.json --harness devin --event stop \
-//!       --state-dir DIR [--timeout-ms N] [--verdict PATH]
+//!       --state-dir DIR [--timeout-ms N] [--verdict PATH] [--scopes S.json]
 //!
 //! stdin: the host's event payload JSON. stdout: the harness's hook contract
 //! JSON. State (checkpoints/counters/once-fences) persists per session under
@@ -16,11 +16,17 @@
 //! `--verdict PATH` writes one host-independent JSON conclusion atomically.
 //! Callers such as A4AA read `blocked`/`decision`/`reasons`/`violations` from
 //! that document instead of inferring a block from the process status.
+//!
+//! `--scopes FILE` mounts caller-declared scope constraints (tool/path/arg
+//! predicates plus a ruling and optional degradation rule per rule). Their
+//! rulings join the program's response before emission — a scope deny still
+//! blocks even when the program approved.
 
 use ahe::check::check_program;
 use ahe::emit::emit;
 use ahe::eval::{run_program_with_deadline, State};
 use ahe::model::Program;
+use ahe::scope::Scope;
 use ahe::verdict::Verdict;
 use ahe::HookEvent;
 use serde_json::{Map, Value};
@@ -29,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: ahe run --program P --harness H --event E --state-dir D \
-                     [--timeout-ms N] [--verdict PATH]";
+                     [--timeout-ms N] [--verdict PATH] [--scopes S]";
 
 fn arg(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
@@ -222,6 +228,18 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Caller-mounted scope constraints — a file that does not read or parse
+    // is an invocation error, like the program itself.
+    let scopes = arg(&args, "--scopes").map(|path| {
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            eprintln!("cannot read {path}: {e}");
+            std::process::exit(2)
+        });
+        Scope::from_json(&text).unwrap_or_else(|e| {
+            eprintln!("scopes {path} does not parse: {e}");
+            std::process::exit(2)
+        })
+    });
     for err in check_program(&prog) {
         eprintln!("check: {err}"); // ill-formed program: report, still run —
     } // hook semantics prefer degrade-over-deny at invocation time.
@@ -251,6 +269,14 @@ fn main() {
         write_verdict_or_exit(verdict_path.as_deref(), &verdict);
         return;
     }
+
+    // Mounted scope rulings join the program's response — same monoid, so a
+    // scope deny still outranks a program approve. A timed-out fold already
+    // returned above: fail-open never reaches the scope gate.
+    let rsp = match &scopes {
+        Some(scope) => rsp.merge(scope.evaluate(&payload, &state)),
+        None => rsp,
+    };
 
     // Emit first: if the host cannot express the response, nothing commits —
     // no checkpoints consumed, no journal lines, no spawns. Refusal is

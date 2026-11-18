@@ -33,8 +33,11 @@ One `ahe` crate contains the shared library modules and the CLI:
 - `model` — the DSL AST (JSON program → handlers → steps/conditions)
 - `check` — static semantics: expression typing + event×action legality
 - `eval` — dynamic semantics: total expression eval, ordered step fold, the
-  `Response` merge monoid, bounded `run` children, per-session state, and
-  optional invocation deadlines (`run_program_with_deadline`)
+  `Response` merge monoid (four verdict families — allow, deny, suspend
+  `defer` with an opaque host-resume payload, and `forward` escalation to
+  an external validator — joined `∅ < approve < defer < forward < block`),
+  bounded `run` children, per-session state, and optional invocation
+  deadlines (`run_program_with_deadline`)
 - `emit` — lowering `↓_a`: `Response` → a concrete host contract
   (generic `hookSpecificOutput` family, cursor's flat `continue` shape,
   antigravity's per-event contract family: PreToolUse →
@@ -42,7 +45,15 @@ One `ahe` crate contains the shared library modules and the CLI:
   PreInvocation/PostInvocation → `injectSteps[].ephemeralMessage` +
   `terminationBehavior`, Stop → `decision`), failing closed on
   Unsupported/Unknown action kinds
-- `caps` — the probed per-harness capability matrix
+- `caps` — the probed per-harness capability matrix, including the
+  `ScopeCaps` fine-grained-interception declaration (which scope
+  dimensions — tool name, argument payloads — each harness can evaluate)
+- `scope` — caller-mounted declarative scope constraints: rules conjoin
+  tool/path/argument predicates to a four-family verdict
+  (`allow`/`deny`/`defer`/`forward`), each with an optional
+  caller-declared degradation rule (`on_unevaluable`) for predicates that
+  cannot be evaluated. Rules fold into the same `Response` monoid — pure
+  mechanism, no built-in policy
 - `freshness` — the reviewed upstream hook-key sheet (native event keys,
   payload fields, renames) plus the drift audit that pins `caps` and
   `install` to it
@@ -79,8 +90,12 @@ cargo install ahe
 ```
 ahe run --program program.json --harness devin --event post_tool_use \
     --state-dir ~/.local/state/ahe [--timeout-ms 5000] [--verdict verdict.json] \
-    < payload.json
+    [--scopes scopes.json] < payload.json
 ```
+
+`--scopes` mounts caller-declared scope rules (`{"rules": [...]}` — tool /
+path / argument predicates plus a verdict and optional `on_unevaluable`
+degradation) whose rulings join the program's response before emission.
 
 `--timeout-ms` bounds the step fold (checked between steps and handlers),
 caps every `run` child by the remaining budget, and bounds the child's stdout
@@ -99,6 +114,10 @@ invocation. Timeout is a fail-open safety bound.
   "timed_out": false
 }
 ```
+
+`decision` is one of `approve` (allow), `block` (deny), `defer` (suspend —
+the opaque host-resume payload travels in `defers`), `forward` (escalate —
+the external validator targets travel in `forwards`), or `none`.
 
 A blocked hook is a successful evaluation (`exit 0`); the decision and its
 reason travel in the contract/verdict, not in the process status.

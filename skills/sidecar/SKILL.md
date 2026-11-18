@@ -21,7 +21,7 @@ NDJSON service.
 ```sh
 ahe run --program program.json --harness devin --event stop \
     --state-dir state [--timeout-ms 5000] [--verdict verdict.json] \
-    < event.json > contract.json
+    [--scopes scopes.json] < event.json > contract.json
 ```
 
 - Each invocation handles one lifecycle event, not a program-to-artifact compilation.
@@ -37,8 +37,14 @@ ahe run --program program.json --harness devin --event stop \
   State save, no returned journal/spawn effects, verdict `timed_out: true`.
 - `--verdict PATH` atomically writes the `ahe.verdict.v1` conclusion
   (`decision`, `blocked`, `reasons`, `violations`, `emitted`, `timed_out`,
-  optional `contract`). Read this — not the exit status — to learn whether a
-  hook blocked and why. Never pass `-`: stdout is the contract.
+  optional `contract`, plus `defers`/`forwards` when those rulings fired).
+  `decision` is `approve`, `block`, `defer`, `forward` or `none`. Read this
+  — not the exit status — to learn whether a hook blocked and why. Never
+  pass `-`: stdout is the contract.
+- `--scopes FILE` mounts caller-declared scope rules (tool/path/args
+  predicates → `allow`/`deny`/`defer`/`forward`, optional `on_unevaluable`
+  degradation); rulings join the program's response before emission and an
+  unparseable file exits 2.
 - Refused emission prints `{}` and returns successful process status
   (fail-open), without saving State or executing returned journal/spawn
   effects. Run children may already have executed during evaluation;
