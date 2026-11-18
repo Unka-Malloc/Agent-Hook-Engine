@@ -112,23 +112,44 @@ impl State {
     /// Persist atomically: an exclusively-created temp in the separate
     /// `.ahe-tmp` namespace (so a session id can never name the tempfile or
     /// collide with another writer) renamed over the session file — a
-    /// crashed invocation never half-writes a checkpoint.
+    /// crashed invocation never half-writes a checkpoint. Directories the
+    /// save creates and the staged file are owner-only: checkpoint data
+    /// stays private in a traversable state directory under a permissive
+    /// umask, and a replacement keeps the destination's restrictive mode.
     pub fn save(&self, dir: &std::path::Path, session: &str) -> std::io::Result<()> {
         use std::io::Write;
-        std::fs::create_dir_all(dir)?;
+        private_dir(dir)?;
         let tmpdir = dir.join(".ahe-tmp");
-        std::fs::create_dir_all(&tmpdir)?;
+        private_dir(&tmpdir)?;
         let v = serde_json::to_value(self).map_err(std::io::Error::other)?;
         let body = v.to_string();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(State::path_in(dir, session))
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o600)
+                .min(0o600)
+        };
         for attempt in 0..64u32 {
             let tmp = tmpdir.join(format!("{}-{attempt}.json", std::process::id()));
             let written = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&tmp)
-                .and_then(|mut f| f.write_all(body.as_bytes()));
+                .open(&tmp);
             match written {
-                Ok(()) => return std::fs::rename(tmp, State::path_in(dir, session)),
+                Ok(mut f) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+                    }
+                    if let Err(e) = f.write_all(body.as_bytes()) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    return std::fs::rename(tmp, State::path_in(dir, session));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -137,6 +158,131 @@ impl State {
             std::io::ErrorKind::AlreadyExists,
             "could not claim an exclusive state tempfile",
         ))
+    }
+
+    /// Rebase another writer's committed work into `self`: apply the delta
+    /// `base` → `changed` so two writers that loaded the same snapshot no
+    /// longer last-writer-wins. Counters sum their deltas, appended list
+    /// items extend the current list, checkpoints overwrite only the keys
+    /// that moved, and `fired` unions.
+    pub fn merge_delta(&mut self, base: &State, changed: &State) {
+        for (key, &value) in &changed.counters {
+            let delta = value - base.counters.get(key).copied().unwrap_or(0);
+            if delta != 0 {
+                *self.counters.entry(key.clone()).or_insert(0) += delta;
+            }
+        }
+        for (key, list) in &changed.lists {
+            let entry = self.lists.entry(key.clone()).or_default();
+            match base.lists.get(key) {
+                // `changed` extends `base` — append only the new suffix.
+                Some(base_list)
+                    if list.len() >= base_list.len()
+                        && list.iter().zip(base_list).all(|(a, b)| a == b) =>
+                {
+                    entry.extend(list[base_list.len()..].iter().cloned());
+                }
+                // A list `base` never had — everything in it is new.
+                None => entry.extend(list.iter().cloned()),
+                // A bounded push drained the head — the list was rewritten,
+                // not appended; the writer's whole view applies.
+                Some(_) => *entry = list.clone(),
+            }
+        }
+        for (key, value) in &changed.checkpoints {
+            if base.checkpoints.get(key) != Some(value) {
+                self.checkpoints.insert(key.clone(), value.clone());
+            }
+        }
+        self.fired.extend(changed.fired.iter().cloned());
+    }
+
+    /// Commit `changed` — a [`State`] loaded from `base` then mutated — as a
+    /// delta over whatever is persisted now, inside the session's short
+    /// state lock. Two writers that both loaded `base` no longer overwrite
+    /// each other: each applies only its own increment. Returns `true`
+    /// when the commit rewrote the file. A lock that cannot be claimed
+    /// degrades to the same merge, unlocked — the hook must not stall and
+    /// the merge still preserves anything committed between the loads.
+    pub fn commit_delta(
+        dir: &std::path::Path,
+        session: &str,
+        base: &State,
+        changed: &State,
+    ) -> std::io::Result<bool> {
+        let _lock = lock_state(dir, session);
+        let mut fresh = State::load(dir, session);
+        let before = fresh.clone();
+        fresh.merge_delta(base, changed);
+        if fresh == before && State::path_in(dir, session).exists() {
+            return Ok(false);
+        }
+        fresh.save(dir, session).map(|()| true)
+    }
+}
+
+/// `create_dir_all` that gives the directories it creates owner-only
+/// access — state, temp and lock directories hold checkpoint data a
+/// permissive umask must not expose.
+fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// A claimed session-state lock — removes its lockfile on drop.
+#[derive(Debug)]
+pub(crate) struct StateLock(std::path::PathBuf);
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Claim the session's state lock under `<dir>/.ahe-lock/`: `create_new`
+/// makes the take atomic across processes. A lockfile older than 30s is
+/// broken — its holder crashed before releasing; a bounded retry keeps a
+/// wedged lock from stalling the host's hook pipeline (the caller then
+/// proceeds unlocked and notes the degraded write).
+pub(crate) fn lock_state(dir: &std::path::Path, session: &str) -> Option<StateLock> {
+    let lock_dir = dir.join(".ahe-lock");
+    private_dir(&lock_dir).ok()?;
+    let path = lock_dir.join(encode_component(session));
+    const STALE: Duration = Duration::from_secs(30);
+    let budget = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Some(StateLock(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .map(|t| t.elapsed().map(|e| e > STALE).unwrap_or(false))
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if Instant::now() >= budget {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
     }
 }
 
@@ -711,7 +857,7 @@ fn from_contract(v: &Value, violations: &mut Vec<String>) -> Response {
 /// exited shell can no longer leave a pipe-holding grandchild that keeps
 /// the drain thread accumulating output nobody consumes.
 #[cfg(unix)]
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -723,7 +869,7 @@ fn kill_tree(child: &mut Child) {
 }
 
 #[cfg(not(unix))]
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     // std exposes no job-object equivalent; the direct child is killed and
     // the bounded drain abandonment keeps the deadline honest.
     let _ = child.kill();
@@ -1899,5 +2045,37 @@ mod tests {
             );
             assert_eq!(top, json!(max), "ListCountMax {key}");
         }
+    }
+
+    /// Two writers that loaded the same snapshot commit disjoint deltas:
+    /// neither counter is lost to last-writer-wins, and a commit that
+    /// changed nothing does not rewrite the file.
+    #[test]
+    fn commit_delta_merges_concurrent_writers() {
+        let dir = std::env::temp_dir().join(format!("ahe-delta-{}", std::process::id()));
+        let session = "s1";
+        let base = State::load(&dir, session);
+        let mut a = base.clone();
+        *a.counters.entry("seen".into()).or_insert(0) += 1;
+        a.lists.entry("items".into()).or_default().push(json!("a"));
+        let mut b = base.clone();
+        *b.counters.entry("fired".into()).or_insert(0) += 1;
+        b.lists.entry("items".into()).or_default().push(json!("b"));
+
+        assert!(State::commit_delta(&dir, session, &base, &a).unwrap());
+        assert!(State::commit_delta(&dir, session, &base, &b).unwrap());
+        let merged = State::load(&dir, session);
+        assert_eq!(merged.counters.get("seen"), Some(&1));
+        assert_eq!(merged.counters.get("fired"), Some(&1));
+        assert_eq!(
+            merged.lists.get("items"),
+            Some(&vec![json!("a"), json!("b")]),
+            "appended items from both writers survive"
+        );
+
+        // A no-change commit reports false and rewrites nothing.
+        let again = State::load(&dir, session);
+        assert!(!State::commit_delta(&dir, session, &again, &again).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

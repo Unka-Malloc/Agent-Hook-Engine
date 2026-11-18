@@ -125,10 +125,11 @@ fn a_scope_forward_emits_claude_ask_and_names_the_validator() {
 }
 
 #[test]
-fn a_scope_defer_is_refused_fail_closed_but_recorded() {
+fn a_scope_defer_is_refused_then_denied_because_review_is_mandatory() {
     let case = Case::new("defer");
-    // Devin's defer cell is unprobed: the wire refuses, the verdict keeps
-    // the suspended intent and its opaque resume payload.
+    // Devin's defer cell is unprobed: the wire refuses a mandatory review,
+    // and a review the host cannot deliver is a denial — never a silent
+    // proceed. The refusal stays in the verdict's violations.
     let scopes = r#"{"rules":[{"name":"hold","tool":".*",
         "verdict":{"op":"defer","resume":{"op":"obj","fields":{"tool":{"op":"payload","path":"tool_name"}}}}}]}"#;
     let (code, contract, stderr, verdict) = case.run(
@@ -139,11 +140,15 @@ fn a_scope_defer_is_refused_fail_closed_but_recorded() {
         r#"{"tool_name":"exec","session_id":"s1"}"#,
     );
     assert_eq!(code, 0);
-    assert_eq!(contract, serde_json::json!({}));
+    assert_eq!(contract["decision"], "block");
     assert!(stderr.contains("Defer"));
-    assert_eq!(verdict["decision"], "none");
-    assert_eq!(verdict["emitted"], false);
-    assert_eq!(verdict["defers"], serde_json::json!([{"tool": "exec"}]));
+    assert_eq!(verdict["decision"], "block");
+    assert_eq!(verdict["blocked"], true);
+    assert!(verdict["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().unwrap().contains("emit refused")));
 }
 
 #[test]

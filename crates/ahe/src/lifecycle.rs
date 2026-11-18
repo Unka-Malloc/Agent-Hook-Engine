@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Version discriminator recorded in every generated spec file.
 pub const SPEC_SCHEMA: &str = "ahe.lifecycle.v1";
@@ -207,8 +208,20 @@ pub fn validate(set: &str, bindings: &[Binding]) -> Vec<String> {
                     binding.name
                 ));
             }
+            Reaction::Rpc { endpoint, .. } if !is_https(endpoint) => {
+                issues.push(format!(
+                    "binding {:?} rpc endpoint {endpoint:?} is not an https URL",
+                    binding.name
+                ));
+            }
             Reaction::Http { url, .. } if url.trim().is_empty() => {
                 issues.push(format!("binding {:?} has an empty url", binding.name));
+            }
+            Reaction::Http { url, .. } if !is_https(url) => {
+                issues.push(format!(
+                    "binding {:?} http url {url:?} is not an https URL",
+                    binding.name
+                ));
             }
             _ => {}
         }
@@ -220,6 +233,15 @@ pub fn validate(set: &str, bindings: &[Binding]) -> Vec<String> {
         }
     }
     issues
+}
+
+/// The one transport a remote reaction may use — HTTPS only. Declaration
+/// validation and the curl pin enforce the same boundary, so a binding
+/// fails closed rather than silently downgrading to plaintext.
+fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        && url.len() > "https://".len()
 }
 
 fn intent_of(binding: &Binding) -> HookIntent {
@@ -477,15 +499,26 @@ pub fn plan(
 /// harness: the hook entries plus the spec files ride `install_bundle`'s
 /// ledger, so `uninstall_bundle` removes the hook contributions and the
 /// spec artifacts byte-exactly. `bundle_conflicts` reports a foreign or
-/// claimed spec path before any write.
-pub fn bundle(set: &str, harness: &str, bindings: &[Binding], state_dir: &str) -> install::Bundle {
-    let lowered = lower(set, harness, bindings, state_dir).unwrap_or_default();
-    install::Bundle {
+/// claimed spec path before any write. The same validated pass `plan`
+/// runs gates this entry point — a malformed set or binding name can
+/// never reach a generated store command or a spec file's name.
+pub fn bundle(
+    set: &str,
+    harness: &str,
+    bindings: &[Binding],
+    state_dir: &str,
+) -> Result<install::Bundle, Vec<String>> {
+    let issues = validate(set, bindings);
+    if !issues.is_empty() {
+        return Err(issues);
+    }
+    let lowered = lower(set, harness, bindings, state_dir)?;
+    Ok(install::Bundle {
         name: set.to_owned(),
         targets: vec![harness.to_owned()],
         hooks: lowered.decls,
         artifacts: lowered.artifacts,
-    }
+    })
 }
 
 // -------------------------------- fire ------------------------------------
@@ -550,24 +583,81 @@ fn token_base(spec: &Spec) -> String {
     format!("{}-{}", spec.set, spec.binding.name)
 }
 
+/// The outcome of one atomic `create_new` token claim.
+enum Claim {
+    /// This delivery took the slot; the path is the release handle a
+    /// never-dispatched reaction uses to hand the claim back.
+    Claimed(PathBuf),
+    /// The slot already stands for this key — the event is guarded.
+    Held,
+    /// The slot is held by a *different* key — the caller chains onto the
+    /// next indexed slot instead of letting two dimensions share a quota.
+    Foreign,
+}
+
 /// Atomically claim one token file — `create_new` makes the check-and-set
 /// a single filesystem operation, so concurrent host invocations cannot
-/// both pass. `Ok(true)` claims the slot.
-fn claim_token(dir: &Path, name: &str) -> std::io::Result<bool> {
+/// both pass. `proof` is the claimant's full identity recorded inside the
+/// file: when a slot already exists, matching proof means the same key
+/// holds it (`Held`), anything else means a different key got there first
+/// (`Foreign`). Slots without proof are positional — any existing file
+/// holds them.
+fn claim_token(dir: &Path, name: &str, proof: Option<&str>) -> std::io::Result<Claim> {
     std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dir.join(name))
+        .open(&path)
     {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Ok(mut file) => {
+            if let Some(proof) = proof {
+                let _ = file.write_all(proof.as_bytes());
+            }
+            Ok(Claim::Claimed(path))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let claim = match proof {
+                Some(proof) => match std::fs::read_to_string(&path) {
+                    Ok(held) if held == proof => Claim::Held,
+                    Ok(_) => Claim::Foreign,
+                    // An unreadable token cannot prove it is ours — stay
+                    // conservative and treat the dimension as claimed.
+                    Err(_) => Claim::Held,
+                },
+                None => Claim::Held,
+            };
+            Ok(claim)
+        }
         Err(e) => Err(e),
     }
 }
 
-/// Claim the guard for this delivery. `false` means the delivery is
-/// guarded — the token already exists or the counter is exhausted.
+/// What the guard decided for this delivery.
+enum GuardClaim {
+    /// No quota — a `Every` guard.
+    Unbounded,
+    /// A slot was claimed; the path releases it if nothing is dispatched.
+    Claimed(PathBuf),
+    /// Already claimed or exhausted — the reaction must not run.
+    Guarded,
+}
+
+/// FNV-1a over 128 bits — the slot digest for a guard key too long to
+/// carry in a filename. The token still records the complete typed key,
+/// so the digest only ever narrows the lookup; a collision chains onto
+/// an indexed sibling instead of merging two caller-chosen dimensions.
+fn fnv1a_128(bytes: &[u8]) -> u128 {
+    let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for &b in bytes {
+        h ^= u128::from(b);
+        h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    h
+}
+
+/// Claim the guard for this delivery. `Guarded` means the delivery is
+/// fenced — the token already stands for this key or the bound is spent.
 fn claim_guard(
     spec: &Spec,
     payload: &Value,
@@ -575,29 +665,74 @@ fn claim_guard(
     dir: &Path,
     cx: &Patterns<'_>,
     diagnostics: &mut Vec<String>,
-) -> Result<bool, std::io::Error> {
+) -> Result<GuardClaim, std::io::Error> {
     let base = token_base(spec);
     match &spec.binding.guard {
-        Guard::Every => Ok(true),
-        Guard::OncePerSession => claim_token(dir, &format!("{base}.once")),
+        Guard::Every => Ok(GuardClaim::Unbounded),
+        Guard::OncePerSession => match claim_token(dir, &format!("{base}.once"), None)? {
+            Claim::Claimed(path) => Ok(GuardClaim::Claimed(path)),
+            _ => Ok(GuardClaim::Guarded),
+        },
         Guard::OncePer { key } => {
             let mut violations = Vec::new();
             let key = eval::eval(key, payload, state, cx, &mut violations);
             diagnostics.extend(violations);
-            let key = match key {
-                Value::String(s) => s,
-                other => other.to_string(),
-            };
-            let safe = eval::encode_component(&key);
-            claim_token(dir, &format!("{base}-{}.once", &safe[..safe.len().min(64)]))
-        }
-        Guard::AtMost { n } => {
-            for slot in 1..=*n {
-                if claim_token(dir, &format!("{base}.{slot}"))? {
-                    return Ok(true);
+            // The identity is the key's complete typed JSON — `"1"` and
+            // `1` differ, so two distinct idempotency dimensions can
+            // never share a quota. Short keys ride the filename
+            // injectively; a longer key takes a digest slot that records
+            // the full key and chains on a foreign occupant.
+            let typed = key.to_string();
+            let encoded = eval::encode_component(&typed);
+            if encoded.len() <= 200 {
+                return match claim_token(dir, &format!("{base}-{encoded}.once"), None)? {
+                    Claim::Claimed(path) => Ok(GuardClaim::Claimed(path)),
+                    _ => Ok(GuardClaim::Guarded),
+                };
+            }
+            for chain in 0..64u32 {
+                let suffix = if chain == 0 {
+                    String::new()
+                } else {
+                    format!("-{chain}")
+                };
+                let name = format!(
+                    "{base}-k{}-{:032x}{suffix}.once",
+                    typed.len(),
+                    fnv1a_128(typed.as_bytes())
+                );
+                match claim_token(dir, &name, Some(&typed))? {
+                    Claim::Claimed(path) => return Ok(GuardClaim::Claimed(path)),
+                    Claim::Held => return Ok(GuardClaim::Guarded),
+                    Claim::Foreign => continue,
                 }
             }
-            Ok(false)
+            Ok(GuardClaim::Guarded)
+        }
+        Guard::AtMost { n } => {
+            // One atomic create per claim: `.next` carries the persistent
+            // high-water hint so a delivery probes only the first free
+            // slot, and `.exhausted` makes a settled guard a single stat
+            // per event instead of a rescan of taken slots.
+            if dir.join(format!("{base}.exhausted")).exists() {
+                return Ok(GuardClaim::Guarded);
+            }
+            let hint = std::fs::read_to_string(dir.join(format!("{base}.next")))
+                .ok()
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .unwrap_or(1)
+                .max(1);
+            for slot in (hint..=*n).chain(1..hint.min(n.saturating_add(1))) {
+                if let Claim::Claimed(path) = claim_token(dir, &format!("{base}.{slot}"), None)? {
+                    // Advisory only — a stale hint costs a probe, never a
+                    // lost or double claim.
+                    let _ =
+                        std::fs::write(dir.join(format!("{base}.next")), (slot + 1).to_string());
+                    return Ok(GuardClaim::Claimed(path));
+                }
+            }
+            let _ = claim_token(dir, &format!("{base}.exhausted"), None);
+            Ok(GuardClaim::Guarded)
         }
     }
 }
@@ -627,49 +762,121 @@ fn epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// How far a reaction got — the guard spends its claim only on a delivery
+/// the engine can stand behind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Dispatch {
+    /// The reaction completed: the child exited cleanly and produced a
+    /// usable contract, the emission lowered, or the endpoint answered.
+    Confirmed,
+    /// Nothing was sent — the child never spawned, the emission was
+    /// refused, or the request never reached the transport. The claimed
+    /// token is released so a later delivery can fire instead.
+    NotDispatched,
+    /// Reachability or the result is unknowable — the request may have
+    /// landed. The claim stays held (a second fire could repeat the side
+    /// effect) but `fired`/`last` are not incremented on a maybe.
+    Uncertain,
+}
+
 /// Run `command` through the platform shell with `payload` on stdin,
 /// returning whatever the command printed — it may itself emit a hook
-/// contract. Failures and a non-JSON body become a diagnostic plus `{}`.
-fn run_command(command: &str, payload: &Value, diagnostics: &mut Vec<String>) -> Value {
+/// contract. stdin is fed on a helper thread while the main thread drains
+/// stdout: a child that answers before consuming its input can never
+/// deadlock the exchange on a full pipe, and once the child exits a bound
+/// drain keeps a pipe-holding descendant from parking the shim. A spawn,
+/// I/O or exit failure classifies the dispatch; the caller imposes no
+/// default time limit — the host's own hook deadline bounds the run.
+fn run_command(command: &str, payload: &Value, diagnostics: &mut Vec<String>) -> (Value, Dispatch) {
     #[cfg(unix)]
     let (shell, flag) = ("sh", "-c");
     #[cfg(windows)]
     let (shell, flag) = ("cmd", "/C");
-    let mut child = match Command::new(shell)
+    let mut invocation = Command::new(shell);
+    invocation
         .arg(flag)
         .arg(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
+        .stderr(Stdio::inherit());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        // Own process group: an exited shell can no longer leave a
+        // pipe-holding descendant behind when the drain is cut.
+        invocation.process_group(0);
+    }
+    let mut child = match invocation.spawn() {
         Ok(child) => child,
         Err(e) => {
             diagnostics.push(format!("reaction command failed to spawn: {e}"));
-            return json!({});
+            return (json!({}), Dispatch::NotDispatched);
         }
     };
-    let body = payload.to_string();
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(body.as_bytes());
-    }
-    let mut stdout = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout);
-    }
+    let writer = child.stdin.take().map(|mut stdin| {
+        let body = payload.to_string();
+        std::thread::spawn(move || stdin.write_all(body.as_bytes()))
+    });
+    let mut out = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let read = out.read_to_end(&mut buffer).map(|_| buffer);
+        let _ = tx.send(read);
+    });
     let status = child.wait();
-    if let Ok(status) = status {
-        if !status.success() {
-            diagnostics.push(format!("reaction command exited {status}"));
+    // Once the child is gone its own output is complete — a descendant
+    // still holding the pipe must not park the shim, so the post-exit
+    // drain is bounded and the dead tree is taken down on a stall.
+    let stdout = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(read) => Some(read),
+        Err(_) => {
+            eval::kill_tree(&mut child);
+            diagnostics
+                .push("reaction command left stdout open after exit; drain abandoned".to_owned());
+            rx.recv_timeout(Duration::from_secs(1)).ok()
+        }
+    };
+    if let Some(writer) = writer {
+        match writer.join() {
+            Ok(Err(e)) => diagnostics.push(format!("reaction command stdin failed: {e}")),
+            Err(_) => diagnostics.push("reaction command stdin writer was lost".to_owned()),
+            _ => {}
         }
     }
-    match serde_json::from_str::<Value>(stdout.trim()) {
-        Ok(contract) if !stdout.trim().is_empty() => contract,
-        _ => {
-            if !stdout.trim().is_empty() {
-                diagnostics.push("reaction command stdout is not a JSON contract".to_owned());
-            }
-            json!({})
+    let _ = reader.join();
+    let status = match status {
+        Ok(status) if status.success() => status,
+        Ok(status) => {
+            diagnostics.push(format!("reaction command exited {status}"));
+            return (json!({}), Dispatch::Uncertain);
+        }
+        Err(e) => {
+            diagnostics.push(format!("reaction command wait failed: {e}"));
+            return (json!({}), Dispatch::Uncertain);
+        }
+    };
+    let _ = status;
+    let stdout = match stdout {
+        Some(Ok(bytes)) => bytes,
+        Some(Err(e)) => {
+            diagnostics.push(format!("reaction command stdout read failed: {e}"));
+            return (json!({}), Dispatch::Uncertain);
+        }
+        None => {
+            diagnostics.push("reaction command stdout was abandoned".to_owned());
+            return (json!({}), Dispatch::Uncertain);
+        }
+    };
+    let text = String::from_utf8_lossy(&stdout);
+    if text.trim().is_empty() {
+        return (json!({}), Dispatch::Confirmed);
+    }
+    match serde_json::from_str::<Value>(text.trim()) {
+        Ok(contract) => (contract, Dispatch::Confirmed),
+        Err(_) => {
+            diagnostics.push("reaction command stdout is not a JSON contract".to_owned());
+            (json!({}), Dispatch::Uncertain)
         }
     }
 }
@@ -677,33 +884,184 @@ fn run_command(command: &str, payload: &Value, diagnostics: &mut Vec<String>) ->
 /// `curl` performs the remote reactions — POSTing the JSON-RPC envelope or
 /// the HTTP body. `curl` ships with the host OSes the engine targets; a
 /// missing binary is a diagnostic, not a crash.
-fn run_curl(args: &[String], diagnostics: &mut Vec<String>) {
-    let status = Command::new("curl")
+///
+/// The transport is pinned: `-q` ignores the ambient curlrc, `--proto` and
+/// `--proto-redir` refuse anything but HTTPS (a redirect cannot downgrade
+/// or change scheme), `--data-raw` sends the body literally — never an
+/// `@file` read — and the destination passes after `--` so an endpoint
+/// value is always one literal URL, never parsed as an option. Peer
+/// verification stays on the platform trust store.
+fn curl_args(url: &str, method: &str, body: Option<String>) -> Result<Vec<String>, String> {
+    if !is_https(url) {
+        return Err(format!(
+            "reaction destination {url:?} is not an https URL — refusing transport"
+        ));
+    }
+    if method.is_empty()
+        || !method
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!(
+            "reaction method {method:?} is not an HTTP method token"
+        ));
+    }
+    let mut args = vec![
+        "-q".to_owned(),
+        "-sS".to_owned(),
+        "--proto".to_owned(),
+        "=https".to_owned(),
+        "--proto-redir".to_owned(),
+        "=https".to_owned(),
+        "-X".to_owned(),
+        method.to_owned(),
+    ];
+    if let Some(body) = body {
+        args.push("-H".to_owned());
+        args.push("content-type: application/json".to_owned());
+        args.push("--data-raw".to_owned());
+        args.push(body);
+    }
+    args.push("-w".to_owned());
+    args.push("\n%{http_code}".to_owned());
+    args.push("--".to_owned());
+    args.push(url.to_owned());
+    Ok(args)
+}
+
+/// One curl invocation; on exit 0 returns `(body, http_status)`. Failures
+/// classify the dispatch: resolve/connect/TLS-setup errors mean nothing
+/// was sent, anything after the request could have left means the side
+/// effect is unknowable.
+fn run_curl(args: &[String], diagnostics: &mut Vec<String>) -> Result<(String, u16), Dispatch> {
+    let output = Command::new("curl")
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .status();
-    match status {
-        Ok(status) if status.success() => {}
-        Ok(status) => diagnostics.push(format!("reaction curl exited {status}")),
-        Err(e) => diagnostics.push(format!("reaction curl failed to run: {e}")),
+        .output();
+    let output = match output {
+        Err(e) => {
+            diagnostics.push(format!("reaction curl failed to run: {e}"));
+            return Err(Dispatch::NotDispatched);
+        }
+        Ok(output) => output,
+    };
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        diagnostics.push(format!("reaction curl exited {code}"));
+        return Err(match code {
+            // Setup and pre-transfer failures — the request never left.
+            1..=7 | 35 | 51 | 58..=60 | 77 | 83 | 90 | 96 | 97 => Dispatch::NotDispatched,
+            _ => Dispatch::Uncertain,
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    match text.rsplit_once('\n') {
+        Some((body, status)) => Ok((body.to_owned(), status.trim().parse::<u16>().unwrap_or(0))),
+        None => Ok((text, 0)),
     }
 }
 
-fn perform_reaction(spec: &Spec, payload: &Value, diagnostics: &mut Vec<String>) -> Value {
+/// POST a JSON-RPC 2.0 call. `params` is omitted rather than `null` when
+/// the caller did not declare any. The request id is the claimed guard
+/// token's name — a stable identity a retried claim re-presents, so the
+/// endpoint can deduplicate an uncertain redelivery. Only a 2xx reply
+/// that echoes our id and carries `result` is a confirmed dispatch; an
+/// `error` reply means the call was processed and rejected.
+fn rpc_reaction(
+    endpoint: &str,
+    method: &str,
+    params: Option<&Value>,
+    idempotency: &str,
+    diagnostics: &mut Vec<String>,
+) -> (Value, Dispatch) {
+    let mut envelope = json!({
+        "jsonrpc": "2.0",
+        "id": idempotency,
+        "method": method,
+    });
+    if let Some(params) = params {
+        envelope["params"] = params.clone();
+    }
+    let args = match curl_args(endpoint, "POST", Some(envelope.to_string())) {
+        Ok(args) => args,
+        Err(e) => {
+            diagnostics.push(e);
+            return (json!({}), Dispatch::NotDispatched);
+        }
+    };
+    let (body, status) = match run_curl(&args, diagnostics) {
+        Ok(received) => received,
+        Err(dispatch) => return (json!({}), dispatch),
+    };
+    if !(200..300).contains(&status) {
+        diagnostics.push(format!("reaction rpc returned HTTP {status}"));
+        return (json!({}), Dispatch::Uncertain);
+    }
+    match serde_json::from_str::<Value>(body.trim()) {
+        Ok(reply) if reply.get("id") == Some(&Value::from(idempotency)) => {
+            if let Some(error) = reply.get("error") {
+                diagnostics.push(format!("reaction rpc was rejected: {error}"));
+                (json!({}), Dispatch::Uncertain)
+            } else if reply.get("result").is_some() {
+                (json!({}), Dispatch::Confirmed)
+            } else {
+                diagnostics.push("reaction rpc reply carries neither result nor error".to_owned());
+                (json!({}), Dispatch::Uncertain)
+            }
+        }
+        _ => {
+            diagnostics.push("reaction rpc reply does not answer our request id".to_owned());
+            (json!({}), Dispatch::Uncertain)
+        }
+    }
+}
+
+/// One HTTP request; a 2xx status confirms the dispatch, anything else —
+/// including an unreachable or unverifiable answer — leaves the side
+/// effect unknowable.
+fn http_reaction(
+    url: &str,
+    method: Option<&str>,
+    body: Option<&Value>,
+    diagnostics: &mut Vec<String>,
+) -> (Value, Dispatch) {
+    let args = match curl_args(url, method.unwrap_or("POST"), body.map(Value::to_string)) {
+        Ok(args) => args,
+        Err(e) => {
+            diagnostics.push(e);
+            return (json!({}), Dispatch::NotDispatched);
+        }
+    };
+    match run_curl(&args, diagnostics) {
+        Err(dispatch) => (json!({}), dispatch),
+        Ok((_, status)) if (200..300).contains(&status) => (json!({}), Dispatch::Confirmed),
+        Ok((_, status)) => {
+            diagnostics.push(format!("reaction http returned HTTP {status}"));
+            (json!({}), Dispatch::Uncertain)
+        }
+    }
+}
+
+fn perform_reaction(
+    spec: &Spec,
+    payload: &Value,
+    idempotency: &str,
+    diagnostics: &mut Vec<String>,
+) -> (Value, Dispatch) {
     match &spec.binding.reaction {
         Reaction::Command { command } => run_command(command, payload, diagnostics),
         Reaction::Prompt { text } => {
             let mut rsp = crate::eval::Response::default();
             rsp.contexts.push(text.clone());
             match crate::emit::emit(&spec.harness, spec.binding.event.into(), &rsp) {
-                Ok(contract) => contract,
+                Ok(contract) => (contract, Dispatch::Confirmed),
                 Err(refused) => {
                     for r in refused {
                         diagnostics.push(format!("prompt reaction refused: {r}"));
                     }
-                    json!({})
+                    (json!({}), Dispatch::NotDispatched)
                 }
             }
         }
@@ -711,52 +1069,96 @@ fn perform_reaction(spec: &Spec, payload: &Value, diagnostics: &mut Vec<String>)
             endpoint,
             method,
             params,
-        } => {
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": method,
-                "params": params.clone().unwrap_or(Value::Null),
-            });
-            run_curl(
-                &[
-                    "-sS".to_owned(),
-                    "-X".to_owned(),
-                    "POST".to_owned(),
-                    "-H".to_owned(),
-                    "content-type: application/json".to_owned(),
-                    "--data".to_owned(),
-                    body.to_string(),
-                    endpoint.clone(),
-                ],
-                diagnostics,
-            );
-            json!({})
-        }
+        } => rpc_reaction(endpoint, method, params.as_ref(), idempotency, diagnostics),
         Reaction::Http { url, method, body } => {
-            let mut args = vec![
-                "-sS".to_owned(),
-                "-X".to_owned(),
-                method.clone().unwrap_or_else(|| "POST".to_owned()),
-            ];
-            if let Some(body) = body {
-                args.push("-H".to_owned());
-                args.push("content-type: application/json".to_owned());
-                args.push("--data".to_owned());
-                args.push(body.to_string());
+            http_reaction(url, method.as_deref(), body.as_ref(), diagnostics)
+        }
+    }
+}
+
+/// What a produced contract may carry, bounded by the binding's declared
+/// intent. An enforcement binding gets the full contract; a rewrite keeps
+/// the patch channel; an observation strips every decision, suspension
+/// and rewrite slot so a Notify/Inject binding can never deliver a
+/// permission verdict or an input rewrite the host never asked it for.
+fn bound_contract(intent: HookIntent, contract: &mut Value) {
+    if intent == HookIntent::Enforce {
+        return;
+    }
+    let Some(map) = contract.as_object_mut() else {
+        return;
+    };
+    // Decision and suspension vocabulary — observation may not speak it.
+    for key in [
+        "decision",
+        "continue",
+        "terminationBehavior",
+        "resume",
+        "validator",
+        "forwards",
+        "systemMessage",
+    ] {
+        map.remove(key);
+    }
+    if intent != HookIntent::Rewrite {
+        for key in ["overwrite", "updatedInput"] {
+            map.remove(key);
+        }
+    }
+    if let Some(hso) = map
+        .get_mut("hookSpecificOutput")
+        .and_then(Value::as_object_mut)
+    {
+        for key in [
+            "permissionDecision",
+            "permissionDecisionReason",
+            "resume",
+            "validator",
+            "forwards",
+        ] {
+            hso.remove(key);
+        }
+        if intent != HookIntent::Rewrite {
+            hso.remove("updatedInput");
+        }
+    }
+}
+
+/// The harness-native denial for an enforcement binding that could not
+/// produce a valid decision — an applicable Enforce hook can no longer
+/// abstain by default. Where the surface cannot spell a denial the
+/// contract stays `{}` and the diagnostics say why.
+fn deny_contract(spec: &Spec, diagnostics: &mut Vec<String>) -> Value {
+    let rsp = crate::eval::Response {
+        decision: crate::eval::Decision::Block,
+        reasons: vec![format!(
+            "enforcement binding {:?} could not produce a decision",
+            spec.binding.name
+        )],
+        ..Default::default()
+    };
+    match crate::emit::emit(&spec.harness, spec.binding.event.into(), &rsp) {
+        Ok(contract) => contract,
+        Err(refused) => {
+            for r in refused {
+                diagnostics.push(format!("enforcement denial could not emit: {r}"));
             }
-            args.push(url.clone());
-            run_curl(&args, diagnostics);
             json!({})
         }
     }
 }
 
-/// One `ahe fire` invocation, end to end: count the delivery, gate on the
-/// incremental condition, claim the guard token, perform the reaction and
-/// persist the session state that lets the next delivery see it. The
-/// outcome is fail-open — a guarded or failed delivery never breaks the
-/// host's hook chain.
+/// One `ahe fire` invocation, end to end. Two short state transactions
+/// bracket the work — the first registers the delivery and snapshots the
+/// session state the condition and guard-key expressions read, the second
+/// commits `fired`/`last` after a confirmed dispatch — so concurrent
+/// `run`/`fire` writers that loaded the same snapshot no longer lose each
+/// other's counters. In between, the incremental condition gates, the
+/// guard token is claimed atomically, and the reaction runs. A reaction
+/// that never dispatched releases its claim; one whose reach is
+/// unknowable keeps it (a second fire could repeat the side effect).
+/// The outcome is fail-open — a guarded or failed delivery never breaks
+/// the host's hook chain.
 ///
 /// `state_dir` overrides the directory recorded in the spec; either way a
 /// leading `~`/`$HOME` expands against the firing user's home.
@@ -764,8 +1166,23 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
     let state_dir = expand_home(state_dir.unwrap_or(&spec.state_dir));
     let state_dir = state_dir.as_path();
     let mut diagnostics = Vec::new();
-    let mut state = State::load(state_dir, session);
-    *state.counters.entry(spec.seen_key()).or_insert(0) += 1;
+
+    // Transaction 1 — under the session lock: the seen counter commits
+    // immediately, so a crash after this point still counts the delivery.
+    let state = {
+        let lock = eval::lock_state(state_dir, session);
+        if lock.is_none() {
+            diagnostics
+                .push("state lock unavailable — seen counter write is not serialized".into());
+        }
+        let mut state = State::load(state_dir, session);
+        *state.counters.entry(spec.seen_key()).or_insert(0) += 1;
+        if let Err(e) = state.save(state_dir, session) {
+            diagnostics.push(format!("state save failed: {e}"));
+        }
+        state
+    };
+    sweep_state_dir(state_dir, session);
 
     // The condition and guard-key expressions are binding-fixed: compile
     // their patterns once for this invocation rather than per evaluation.
@@ -778,46 +1195,199 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
     }
     let patterns = Patterns::compile(pattern_set);
 
-    let skip = |state: &State, skipped: Skip, diagnostics: Vec<String>| FireOutcome {
+    let skip = |skipped: Skip, diagnostics: Vec<String>| FireOutcome {
         fired: false,
         skipped: Some(skipped),
         contract: json!({}),
-        diagnostics: {
-            let mut d = diagnostics;
-            if let Err(e) = state.save(state_dir, session) {
-                d.push(format!("state save failed: {e}"));
-            }
-            d
-        },
+        diagnostics,
     };
 
     if !eval_condition(spec, payload, &state, &patterns, &mut diagnostics) {
-        return skip(&state, Skip::ConditionFalse, diagnostics);
+        return skip(Skip::ConditionFalse, diagnostics);
     }
 
     let dir = token_dir(state_dir, session);
-    match claim_guard(spec, payload, &state, &dir, &patterns, &mut diagnostics) {
-        Ok(true) => {}
-        Ok(false) => return skip(&state, Skip::Guarded, diagnostics),
+    let claim = match claim_guard(spec, payload, &state, &dir, &patterns, &mut diagnostics) {
+        Ok(claim) => claim,
         Err(e) => {
             diagnostics.push(format!("guard token could not be claimed: {e}"));
-            return skip(&state, Skip::Unclaimable, diagnostics);
+            return skip(Skip::Unclaimable, diagnostics);
         }
+    };
+    let claimed = match claim {
+        GuardClaim::Guarded => return skip(Skip::Guarded, diagnostics),
+        GuardClaim::Unbounded => None,
+        GuardClaim::Claimed(path) => Some(path),
+    };
+
+    // A stable idempotency handle: the claimed token names this delivery,
+    // so an endpoint can deduplicate a retried dispatch.
+    let idempotency = claimed
+        .as_ref()
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| format!("{}-{}", token_base(spec), epoch_secs()));
+
+    let (mut contract, dispatch) = perform_reaction(spec, payload, &idempotency, &mut diagnostics);
+    match (intent_of(&spec.binding), dispatch) {
+        // An enforcement binding that could not produce a valid decision
+        // delivers the host's denial — abstaining would let the action
+        // proceed unguarded.
+        (HookIntent::Enforce, Dispatch::Confirmed) => {}
+        (HookIntent::Enforce, _) => contract = deny_contract(spec, &mut diagnostics),
+        // An observation or rewrite binding speaks only its own channel,
+        // whatever the helper printed.
+        (intent, _) => bound_contract(intent, &mut contract),
     }
 
-    let contract = perform_reaction(spec, payload, &mut diagnostics);
-    *state.counters.entry(spec.fired_key()).or_insert(0) += 1;
-    state
-        .checkpoints
-        .insert(spec.last_key(), Value::from(epoch_secs()));
-    if let Err(e) = state.save(state_dir, session) {
-        diagnostics.push(format!("state save failed: {e}"));
+    match dispatch {
+        Dispatch::NotDispatched => {
+            // Nothing was sent — hand the claim back so a later delivery
+            // can fire. The token is ours alone, so removing it is safe.
+            if let Some(path) = &claimed {
+                if let Err(e) = std::fs::remove_file(path) {
+                    diagnostics.push(format!("guard token release failed: {e}"));
+                }
+            }
+            diagnostics.push("reaction was never dispatched — the claim is released".into());
+            FireOutcome {
+                fired: false,
+                skipped: None,
+                contract,
+                diagnostics,
+            }
+        }
+        Dispatch::Confirmed => {
+            // Transaction 2 — under the session lock again: commit
+            // `fired`/`last` as a delta over whatever the file holds now.
+            let lock = eval::lock_state(state_dir, session);
+            if lock.is_none() {
+                diagnostics.push("state lock unavailable — fired commit is not serialized".into());
+            }
+            let mut fresh = State::load(state_dir, session);
+            *fresh.counters.entry(spec.fired_key()).or_insert(0) += 1;
+            fresh
+                .checkpoints
+                .insert(spec.last_key(), Value::from(epoch_secs()));
+            if let Err(e) = fresh.save(state_dir, session) {
+                diagnostics.push(format!("state save failed: {e}"));
+            }
+            FireOutcome {
+                fired: true,
+                skipped: None,
+                contract,
+                diagnostics,
+            }
+        }
+        Dispatch::Uncertain => {
+            diagnostics.push("reaction dispatch was not confirmed — the claim stays held".into());
+            FireOutcome {
+                fired: false,
+                skipped: None,
+                contract,
+                diagnostics,
+            }
+        }
     }
-    FireOutcome {
-        fired: true,
-        skipped: None,
-        contract,
-        diagnostics,
+}
+
+/// Default retention for session state: a session quiet for a month is
+/// stale. `AHE_SESSION_TTL_SECS` overrides; `0` disables reclamation.
+const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 24 * 3600;
+/// Housekeeping runs at most once an hour per state directory.
+const SWEEP_INTERVAL_SECS: u64 = 3600;
+
+fn file_age_secs(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| epoch_secs().saturating_sub(d.as_secs()))
+}
+
+/// Reclaim session state that outlived its horizon: session files and
+/// lifecycle-token directories whose newest write predates the TTL are
+/// removed, so a long-lived host does not carry one file per dead session
+/// forever. The invoking session's own file and tokens are never touched;
+/// a token directory is reclaimed only when every token inside is stale
+/// AND the session's own state file is stale or gone — a live session
+/// keeps its claimed guards and its idempotency. Sweep failures stay
+/// silent: housekeeping must never break a delivery.
+fn sweep_state_dir(dir: &Path, session: &str) {
+    let ttl = std::env::var("AHE_SESSION_TTL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SESSION_TTL_SECS);
+    if ttl == 0 {
+        return;
+    }
+    let stale = |path: &Path| file_age_secs(path).is_some_and(|age| age > ttl);
+
+    // One pass per interval, claimed by the marker's mtime — even a failed
+    // sweep does not retry every event.
+    let marker = dir.join(".ahe-sweep");
+    if std::fs::metadata(&marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|d| d.as_secs() > epoch_secs().saturating_sub(SWEEP_INTERVAL_SECS))
+    {
+        return;
+    }
+    let _ = std::fs::write(&marker, epoch_secs().to_string());
+
+    let current_state = State::path_in(dir, session);
+    let current_tokens = eval::encode_component(session);
+
+    // Session state files past the horizon.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file()
+                || path.extension().is_none_or(|e| e != "json")
+                || path == current_state
+            {
+                continue;
+            }
+            if file_age_secs(&path).is_some_and(|age| age > ttl) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    // Token directories: reclaim only when every token inside is stale
+    // and the owning session's state file is stale or already gone.
+    let tokens = dir.join("lifecycle-tokens");
+    if let Ok(sessions) = std::fs::read_dir(&tokens) {
+        for session_dir in sessions.flatten() {
+            let path = session_dir.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(enc) = path.file_name().and_then(|n| n.to_str().map(str::to_owned)) else {
+                continue;
+            };
+            if enc == current_tokens {
+                continue;
+            }
+            let state_file = dir.join(format!("{enc}.json"));
+            if state_file.exists() && file_age_secs(&state_file).is_none_or(|age| age <= ttl) {
+                continue;
+            }
+            let all_stale = std::fs::read_dir(&path)
+                .map(|entries| entries.flatten().all(|e| stale(&e.path())))
+                .unwrap_or(false);
+            if all_stale {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+    // Staged temps a crashed save abandoned.
+    let tmp = dir.join(".ahe-tmp");
+    if let Ok(entries) = std::fs::read_dir(&tmp) {
+        for entry in entries.flatten() {
+            if file_age_secs(&entry.path()).is_some_and(|age| age > ttl) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }
 
@@ -1156,13 +1726,269 @@ mod tests {
                 command: "echo done".to_owned(),
             },
         )];
-        let bundle = bundle("ops", "claude", &bindings, "$HOME/.local/state/ahe");
+        let bundle = bundle("ops", "claude", &bindings, "$HOME/.local/state/ahe")
+            .expect("validated bindings lower into a bundle");
         assert!(bundle.validate().is_empty());
         let plan = bundle.plan().expect("bundle plan");
         assert!(plan
             .artifacts
             .iter()
             .any(|a| a.path == Path::new(".ahe/lifecycle/ops-claude-receipt.json")));
+    }
+
+    #[test]
+    fn once_per_guard_uses_the_full_typed_key() {
+        // `"1"` and `1` are two caller-chosen idempotency dimensions: the
+        // typed key keeps them apart so neither shares the other's quota.
+        let dir = std::env::temp_dir().join(format!("ahe-typed-key-{}", std::process::id()));
+        let marker = dir.join("marker");
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                guard: Guard::OncePer {
+                    key: Expr::Payload {
+                        path: "k".to_owned(),
+                    },
+                },
+                ..binding(
+                    "once",
+                    HookEvent::Stop,
+                    Reaction::Command {
+                        command: format!("echo x >> {}", marker.display()),
+                    },
+                )
+            },
+        };
+        let string_key = json!({"k": "1"});
+        let number_key = json!({"k": 1});
+        assert!(fire(&spec, &string_key, "s1", None).fired);
+        assert_eq!(
+            fire(&spec, &string_key, "s1", None).skipped,
+            Some(Skip::Guarded)
+        );
+        assert!(
+            fire(&spec, &number_key, "s1", None).fired,
+            "a differently-typed key is a different dimension"
+        );
+        let body = std::fs::read_to_string(&marker).expect("marker");
+        assert_eq!(body.lines().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn at_most_settles_into_a_single_exhausted_marker() {
+        let dir = std::env::temp_dir().join(format!("ahe-atmost-{}", std::process::id()));
+        let marker = dir.join("marker");
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                guard: Guard::AtMost { n: 1 },
+                ..binding(
+                    "capped",
+                    HookEvent::Stop,
+                    Reaction::Command {
+                        command: format!("echo x >> {}", marker.display()),
+                    },
+                )
+            },
+        };
+        let payload = json!({});
+        assert!(fire(&spec, &payload, "s1", None).fired);
+        assert_eq!(
+            fire(&spec, &payload, "s1", None).skipped,
+            Some(Skip::Guarded)
+        );
+        // The settled guard left its exhaustion marker — later deliveries
+        // cost one stat, not a rescan of taken slots.
+        let tokens = token_dir(&dir, "s1");
+        assert!(tokens.join("ops-capped.exhausted").exists());
+        assert_eq!(
+            fire(&spec, &payload, "s1", None).skipped,
+            Some(Skip::Guarded)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_undispatched_reaction_releases_its_claim() {
+        // A reaction that never left — here a non-https destination the
+        // transport refuses — hands the claimed token back: the next
+        // delivery fires again instead of being guarded forever.
+        let dir = std::env::temp_dir().join(format!("ahe-release-{}", std::process::id()));
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                guard: Guard::OncePerSession,
+                ..binding(
+                    "call",
+                    HookEvent::Stop,
+                    Reaction::Rpc {
+                        endpoint: "http://insecure/rpc".to_owned(),
+                        method: "ping".to_owned(),
+                        params: None,
+                    },
+                )
+            },
+        };
+        let payload = json!({});
+        let first = fire(&spec, &payload, "s1", None);
+        assert!(!first.fired);
+        assert_eq!(first.skipped, None, "attempted, not guarded");
+        assert!(first.diagnostics.iter().any(|d| d.contains("https")));
+        let second = fire(&spec, &payload, "s1", None);
+        assert_eq!(
+            second.skipped, None,
+            "a released claim lets the next delivery fire again"
+        );
+        // The claimed slot was released — no token remains held.
+        let tokens = token_dir(&dir, "s1");
+        assert!(!tokens.join("ops-call.once").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_enforcement_binding_denies_when_its_helper_cannot_decide() {
+        // An Enforce binding whose helper fails must not abstain — the
+        // contract carries the host's own denial.
+        let dir = std::env::temp_dir().join(format!("ahe-enforce-{}", std::process::id()));
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                intent: Some(HookIntent::Enforce),
+                ..binding(
+                    "gate",
+                    HookEvent::PreToolUse,
+                    Reaction::Command {
+                        command: "exit 1".to_owned(),
+                    },
+                )
+            },
+        };
+        let outcome = fire(&spec, &json!({}), "s1", None);
+        assert_eq!(outcome.contract["decision"], "block");
+        assert!(!outcome.fired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observation_never_delivers_a_permission_decision() {
+        // A Notify binding that prints a decision contract anyway: the
+        // produced contract is bounded by the declared intent — decision
+        // and permission slots are stripped, context channels keep.
+        let dir = std::env::temp_dir().join(format!("ahe-bound-{}", std::process::id()));
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: binding(
+                "watch",
+                HookEvent::Stop,
+                Reaction::Command {
+                    command: "printf '%s' '{\"decision\":\"block\",\"continue\":false,\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"additionalContext\":\"note\"}}'"
+                        .to_owned(),
+                },
+            ),
+        };
+        let outcome = fire(&spec, &json!({}), "s1", None);
+        assert!(outcome.contract.get("decision").is_none());
+        assert!(outcome.contract.get("continue").is_none());
+        let hso = outcome.contract["hookSpecificOutput"]
+            .as_object()
+            .expect("hso");
+        assert!(hso.get("permissionDecision").is_none());
+        assert_eq!(
+            hso.get("additionalContext").and_then(Value::as_str),
+            Some("note")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declaration_validation_flags_a_non_https_destination() {
+        let issues = validate(
+            "ops",
+            &[binding(
+                "call",
+                HookEvent::Stop,
+                Reaction::Http {
+                    url: "http://insecure/hook".to_owned(),
+                    method: None,
+                    body: None,
+                },
+            )],
+        );
+        assert!(
+            issues.iter().any(|i| i.contains("not an https URL")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn sweep_reclaims_stale_sessions_and_preserves_live_idempotency() {
+        let dir = std::env::temp_dir().join(format!("ahe-sweep-{}", std::process::id()));
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                guard: Guard::OncePerSession,
+                ..binding(
+                    "receipt",
+                    HookEvent::Stop,
+                    Reaction::Command {
+                        command: "true".to_owned(),
+                    },
+                )
+            },
+        };
+        // Seed a stale session: its state file and token dir both aged
+        // past the TTL, while this delivery's own session stays live.
+        let old = std::time::SystemTime::now() - Duration::from_secs(48 * 3600);
+        let stale_state = dir.join(format!("{}.json", eval::encode_component("old")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&stale_state, "{}").unwrap();
+        let stale_tokens = token_dir(&dir, "old");
+        std::fs::create_dir_all(&stale_tokens).unwrap();
+        let stale_token = stale_tokens.join("ops-receipt.once");
+        std::fs::write(&stale_token, "").unwrap();
+        for path in [&stale_state, &stale_token] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        std::env::set_var("AHE_SESSION_TTL_SECS", "3600");
+        let first = fire(&spec, &json!({}), "live", None);
+        let second = fire(&spec, &json!({}), "live", None);
+        std::env::remove_var("AHE_SESSION_TTL_SECS");
+
+        assert!(first.fired);
+        assert_eq!(
+            second.skipped,
+            Some(Skip::Guarded),
+            "a live session keeps its claimed guard"
+        );
+        assert!(!stale_state.exists(), "stale state file reclaimed");
+        assert!(!stale_tokens.exists(), "stale token dir reclaimed");
+        assert!(token_dir(&dir, "live").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

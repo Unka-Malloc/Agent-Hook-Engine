@@ -466,6 +466,19 @@ fn main() {
             for v in &rsp.violations {
                 eprintln!("violation: {v}");
             }
+            // A mandatory review that cannot reach the host's native
+            // channel is a denial, in either failure mode: the response
+            // required a decision the host could not deliver, so letting
+            // the action proceed unreviewed was never an option the
+            // program granted. This is not a hook fault — it is an
+            // unmeetable requirement.
+            if matches!(rsp.decision, Decision::Defer | Decision::Forward) {
+                deny(
+                    &deny_ctx,
+                    "required review could not reach the host's decision channel",
+                    rsp.violations,
+                );
+            }
             if fail_closed {
                 deny(
                     &deny_ctx,
@@ -489,9 +502,12 @@ fn main() {
         }
     };
     // Commit only on a real change or a first-ever checkpoint: read-only
-    // events skip the serialize+rename entirely.
+    // events skip the lock+reload entirely. The commit runs the shared
+    // short-transaction protocol — the delta `loaded` → `state` merges
+    // under the session lock so a concurrent `ahe fire` keeps its own
+    // counters and checkpoints instead of being overwritten.
     if state != loaded || !State::path_in(Path::new(&dir), &session).exists() {
-        if let Err(e) = state.save(Path::new(&dir), &session) {
+        if let Err(e) = State::commit_delta(Path::new(&dir), &session, &loaded, &state) {
             eprintln!("state save failed: {e}");
         }
     }

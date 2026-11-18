@@ -79,7 +79,7 @@ fn full_lifecycle_pushdown_binds_arbitrary_reactions() {
             "on-pre",
             HookEvent::PreToolUse,
             Reaction::Rpc {
-                endpoint: "http://localhost:9/rpc".to_owned(),
+                endpoint: "https://localhost:9/rpc".to_owned(),
                 method: "audit.tool".to_owned(),
                 params: Some(json!({"level": "info"})),
             },
@@ -88,7 +88,7 @@ fn full_lifecycle_pushdown_binds_arbitrary_reactions() {
             "on-post",
             HookEvent::PostToolUse,
             Reaction::Http {
-                url: "http://localhost:9/hook".to_owned(),
+                url: "https://localhost:9/hook".to_owned(),
                 method: None,
                 body: Some(json!({"ping": true})),
             },
@@ -250,18 +250,22 @@ fn ahe_fire_cli_honors_the_once_per_session_token() {
 #[test]
 fn ahe_fire_passes_command_stdout_through_as_the_contract() {
     let home = TempHome::new("cli-contract");
+    let mut gate = binding(
+        "gate",
+        HookEvent::SessionEnd,
+        Reaction::Command {
+            command: "cat".to_owned(), // echoes the payload back — a valid JSON contract
+        },
+    );
+    // The decision channel is reserved for enforcement bindings: without
+    // the override a Notify contract would have its decision stripped.
+    gate.intent = Some(ahe::install::HookIntent::Enforce);
     let spec = Spec {
         schema: lifecycle::SPEC_SCHEMA.to_owned(),
         set: "kit".to_owned(),
         harness: "claude".to_owned(),
         state_dir: home.path().join("state").to_string_lossy().into_owned(),
-        binding: binding(
-            "gate",
-            HookEvent::SessionEnd,
-            Reaction::Command {
-                command: "cat".to_owned(), // echoes the payload back — a valid JSON contract
-            },
-        ),
+        binding: gate,
     };
     let spec_path = home.path().join("binding.json");
     fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
@@ -297,7 +301,8 @@ fn bundle_install_and_uninstall_cover_spec_artifacts() {
             text: "turn ended".to_owned(),
         },
     )];
-    let bundle = lifecycle::bundle("kit", "cursor", &bindings, "$HOME/.local/state/ahe");
+    let bundle = lifecycle::bundle("kit", "cursor", &bindings, "$HOME/.local/state/ahe")
+        .expect("validated bindings lower into a bundle");
     let report = install_bundle(home.path(), &bundle).expect("installs");
     assert!(!report.reinstalled);
     assert!(home.exists(".ahe/lifecycle/kit-cursor-on-turn.json"));

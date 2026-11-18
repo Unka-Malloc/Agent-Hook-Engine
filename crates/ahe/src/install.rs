@@ -632,7 +632,13 @@ fn observer_timeout_ms(hook: &HookDecl) -> String {
 /// event still await in order. Observers never veto — a failed run reports
 /// the event, command, reason and stderr excerpt to the host log
 /// (`console.error`, the extension host's diagnostic channel) once.
-const OBSERVER_RUNNER: &str = "const a4aaObserve = (command, timeoutMs, event) =>\n  new Promise((resolve) => {\n    const child = spawn(command, { shell: true, stdio: ['ignore', 'ignore', 'pipe'] });\n    let stderr = '';\n    child.stderr.on('data', (chunk) => { if (stderr.length < 8192) stderr += chunk; });\n    const timer = timeoutMs == null ? null : setTimeout(() => child.kill('SIGTERM'), timeoutMs);\n    let reported = false;\n    const fail = (reason) => {\n      if (reported) return;\n      reported = true;\n      console.error('[a4aa] observer hook failed', { event, command, reason, stderr });\n    };\n    child.once('error', (error) => {\n      if (timer) clearTimeout(timer);\n      fail(`spawn: ${String(error)}`);\n      resolve();\n    });\n    child.once('close', (code, signal) => {\n      if (timer) clearTimeout(timer);\n      if (signal || code !== 0) fail(signal ? `killed by ${signal}` : `exit ${code}`);\n      resolve();\n    });\n  });\n";
+///
+/// The serialized event reaches the child on stdin, normalized by
+/// [`a4aaPayload`]: whichever spelling the host uses for its session id
+/// becomes `session_id`, so an `ahe fire` shim (or any session-aware
+/// observer) sees distinct sessions instead of one shared "default"
+/// state and guard namespace.
+const OBSERVER_RUNNER: &str = "const a4aaPayload = (input) => {\n  const payload = (input && typeof input === 'object') ? { ...input } : {};\n  const props = (payload.properties && typeof payload.properties === 'object') ? payload.properties : {};\n  const session = payload.session_id ?? payload.sessionID ?? payload.sessionId\n    ?? props.session_id ?? props.sessionID ?? props.sessionId;\n  if (session != null && payload.session_id == null) payload.session_id = session;\n  return payload;\n};\nconst a4aaObserve = (command, timeoutMs, event, input) =>\n  new Promise((resolve) => {\n    const child = spawn(command, { shell: true, stdio: ['pipe', 'ignore', 'pipe'] });\n    let stderr = '';\n    child.stderr.on('data', (chunk) => { if (stderr.length < 8192) stderr += chunk; });\n    const timer = timeoutMs == null ? null : setTimeout(() => child.kill('SIGTERM'), timeoutMs);\n    let reported = false;\n    const fail = (reason) => {\n      if (reported) return;\n      reported = true;\n      console.error('[a4aa] observer hook failed', { event, command, reason, stderr });\n    };\n    child.stdin.on('error', () => {});\n    child.stdin.end(JSON.stringify(a4aaPayload(input)));\n    child.once('error', (error) => {\n      if (timer) clearTimeout(timer);\n      fail(`spawn: ${String(error)}`);\n      resolve();\n    });\n    child.once('close', (code, signal) => {\n      if (timer) clearTimeout(timer);\n      if (signal || code !== 0) fail(signal ? `killed by ${signal}` : `exit ${code}`);\n      resolve();\n    });\n  });\n";
 
 /// Pi extension body: one `pi.on` observer per admitted hook, each awaiting
 /// [`OBSERVER_RUNNER`].
@@ -644,7 +650,7 @@ fn pi_extension_body(emitted: &[(&str, &HookDecl)]) -> String {
         let command = serde_json::to_string(&hook.command).unwrap_or_default();
         let timeout = observer_timeout_ms(hook);
         body.push_str(&format!(
-            "  pi.on('{event}', async () => {{ await a4aaObserve({command}, {timeout}, '{event}') }})\n"
+            "  pi.on('{event}', async (input) => {{ await a4aaObserve({command}, {timeout}, '{event}', input) }})\n"
         ));
     }
     body.push_str("}\n");
@@ -661,7 +667,7 @@ fn opencode_plugin_body(emitted: &[(&str, &HookDecl)]) -> String {
         let command = serde_json::to_string(&hook.command).unwrap_or_default();
         let timeout = observer_timeout_ms(hook);
         body.push_str(&format!(
-            "    if (event.type === '{event}') {{ await a4aaObserve({command}, {timeout}, '{event}') }}\n"
+            "    if (event.type === '{event}') {{ await a4aaObserve({command}, {timeout}, '{event}', event) }}\n"
         ));
     }
     body.push_str("  },\n})\n");

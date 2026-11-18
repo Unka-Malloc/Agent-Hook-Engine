@@ -1,6 +1,6 @@
 use ahe::install::{
-    bundle_conflicts, install_bundle, uninstall_bundle, Bundle, BundleConflict, HookDecl,
-    HookEvent, HookIntent, InstallError, Support, UninstallError,
+    bundle_conflicts, install_bundle, uninstall_bundle, Artifact, Bundle, BundleConflict, HookDecl,
+    HookEvent, HookIntent, InstallError, Support, UninstallError, WriteMode,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -651,6 +651,99 @@ fn uninstall_refuses_a_ledger_aiming_outside_legitimate_destinations() {
         );
         assert!(!home.exists("../escape.txt"));
     }
+}
+
+#[test]
+fn uninstall_refuses_an_extra_record_the_manifest_never_declared() {
+    let home = TempHome::new("extras-allowlist");
+    // A real bundle declaring one extra: the ledger records the manifest's
+    // own provenance, and the declared extra installs and uninstalls.
+    let mut manifest = bundle("extras", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extra.txt"),
+        content: "declared\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+    assert!(home.exists("extra.txt"));
+    let ledger: serde_json::Value =
+        serde_json::from_str(&home.read(".ahe/bundles/extras.json")).unwrap();
+    assert_eq!(
+        ledger["extras"],
+        serde_json::json!([{"path": "extra.txt", "mode": {"kind": "create"}}]),
+        "ledger carries the manifest-declared extras"
+    );
+
+    // A record planted into that ledger naming an undeclared scope-relative
+    // path was never produced by this install — uninstall refuses before
+    // touching either file, even though the planted bytes match.
+    home.write("victim.txt", "host owned\n");
+    let mut tampered = ledger.clone();
+    tampered["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "path": "victim.txt",
+            "mode": {"kind": "create"},
+            "fragment": "host owned\n"
+        }));
+    home.write(".ahe/bundles/extras.json", &tampered.to_string());
+    let error = uninstall_bundle(home.path(), "extras").expect_err("untrusted");
+    assert!(
+        matches!(error, UninstallError::UntrustedLedger { .. }),
+        "{error}"
+    );
+    assert_eq!(home.read("victim.txt"), "host owned\n");
+    assert!(home.exists("extra.txt"));
+
+    // A declared path under the wrong write mode is equally unproduced.
+    let mut tampered = ledger.clone();
+    tampered["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "path": "extra.txt",
+            "mode": {"kind": "json-merge", "at": "hooks"},
+            "fragment": "{}"
+        }));
+    home.write(".ahe/bundles/extras.json", &tampered.to_string());
+    let error = uninstall_bundle(home.path(), "extras").expect_err("untrusted");
+    assert!(
+        matches!(error, UninstallError::UntrustedLedger { .. }),
+        "{error}"
+    );
+
+    // The untampered ledger still uninstalls its own contributions
+    // end-to-end — the declared extra and the hook merge both come out.
+    home.write(".ahe/bundles/extras.json", &ledger.to_string());
+    let report = uninstall_bundle(home.path(), "extras").expect("uninstall");
+    assert!(!home.exists("extra.txt"), "{report:?}");
+    assert!(report.ledger_removed);
+}
+
+#[test]
+fn a_legacy_ledger_without_recorded_extras_keeps_the_old_boundary() {
+    let home = TempHome::new("legacy-extras");
+    // A ledger written before install-time provenance existed has no
+    // `extras` field: its extra records keep the old scope-relative
+    // allowance, still bounded by the recorded-bytes checks.
+    home.write("scratch.txt", "installed bytes\n");
+    home.write(
+        ".ahe/bundles/legacy.json",
+        &serde_json::json!({
+            "schema": "ahe.bundle.v1",
+            "name": "legacy",
+            "artifacts": [{
+                "path": "scratch.txt",
+                "mode": {"kind": "create"},
+                "fragment": "installed bytes\n"
+            }]
+        })
+        .to_string(),
+    );
+    let report = uninstall_bundle(home.path(), "legacy").expect("uninstall");
+    assert!(!home.exists("scratch.txt"), "{report:?}");
+    assert!(report.ledger_removed);
 }
 
 #[test]

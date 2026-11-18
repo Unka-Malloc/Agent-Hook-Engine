@@ -443,12 +443,12 @@ fn generated_observers_report_failures_to_the_host_log_without_vetoing() {
             .lines()
             .find(|line| line.contains("exit-7.sh"))
             .unwrap();
-        // The observer awaits the shared runner with its command, bound
-        // and event — a failed run is reported, never rethrown, never an
-        // impersonated Enforce.
+        // The observer awaits the shared runner with its command, bound,
+        // event and the serialized host event — a failed run is reported,
+        // never rethrown, never an impersonated Enforce.
         assert!(
             line.contains(&format!(
-                r#"a4aaObserve("exit-7.sh", null, '{native_event}')"#,
+                r#"a4aaObserve("exit-7.sh", null, '{native_event}', "#,
             )),
             "{line}"
         );

@@ -334,6 +334,16 @@ struct LedgerArtifact {
     contributions: Option<Value>,
 }
 
+/// One manifest-declared extra artifact, recorded at install time — the
+/// provenance that lets uninstall re-authorize extra-artifact records the
+/// way the install did, without ever seeing the manifest again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LedgerExtra {
+    path: String,
+    mode: WriteMode,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Ledger {
@@ -341,6 +351,13 @@ struct Ledger {
     name: String,
     #[serde(default)]
     artifacts: Vec<LedgerArtifact>,
+    /// The bundle manifest's declared `artifacts` as the install saw
+    /// them. `Some` — written by every install since this field existed,
+    /// empty or not — authorizes exactly the recorded extra destinations;
+    /// `None` marks a ledger predating recorded provenance, which keeps
+    /// the old scope-relative allowance for its extras.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extras: Option<Vec<LedgerExtra>>,
 }
 
 impl Ledger {
@@ -396,9 +413,34 @@ impl Ledger {
             ));
         }
         for artifact in &self.artifacts {
-            if !authorized_destination(Path::new(&artifact.path), &artifact.mode) {
+            let relative = Path::new(&artifact.path);
+            if system_destination(relative, &artifact.mode) {
+                continue;
+            }
+            let authorized = match &self.extras {
+                // Install-time provenance: only the extra artifacts the
+                // manifest declared can be recorded — a record naming an
+                // undeclared scope-relative path never came from this
+                // bundle's install.
+                Some(extras) => extras
+                    .iter()
+                    .any(|extra| extra.path == artifact.path && extra.mode == artifact.mode),
+                // A ledger predating recorded provenance keeps the old
+                // boundary: a scope-relative extra outside the engine
+                // namespace that is no catalog store destination, still
+                // bounded by confinement and by the recorded-bytes
+                // checks at restore.
+                None => {
+                    relative.to_str().is_some_and(scope_relative)
+                        && !relative.starts_with(LEDGER_DIR)
+                        && !relative.starts_with(PENDING_DIR)
+                        && !relative.starts_with(super::ENGINE_NAMESPACE)
+                        && !catalog_destination(relative)
+                }
+            };
+            if !authorized {
                 return Err(format!(
-                    "ledger record {} ({:?}) is not a destination install can write",
+                    "ledger record {} ({:?}) was not produced by this bundle's install",
                     artifact.path, artifact.mode
                 ));
             }
@@ -407,13 +449,14 @@ impl Ledger {
     }
 }
 
-/// Whether `relative` with `mode` is a destination an install can
-/// legitimately write: an exact (file, mode) match against the harness
-/// catalog's stores, a whole-file Create inside a bundle-store directory
-/// or the engine's lifecycle-spec directory, or a caller-declared extra
-/// artifact outside the engine namespace — the same boundary the apply
-/// layer enforces on plans, re-applied to the untrusted record.
-fn authorized_destination(relative: &Path, mode: &WriteMode) -> bool {
+/// Whether `relative` with `mode` is a destination the install layer can
+/// write on its own authority: an exact (file, mode) match against the
+/// harness catalog's stores, or a whole-file Create inside the engine's
+/// lifecycle-spec directory — the same boundary the apply layer enforces
+/// on plans, re-applied to the untrusted record. Caller-declared extras
+/// are not authorized here; [`Ledger::verify`] re-authorizes them against
+/// the recorded manifest extras instead.
+fn system_destination(relative: &Path, mode: &WriteMode) -> bool {
     let Some(raw) = relative.to_str() else {
         return false;
     };
@@ -450,10 +493,37 @@ fn authorized_destination(relative: &Path, mode: &WriteMode) -> bool {
             _ => {}
         }
     }
-    // Caller-declared bundle extras: scope-relative paths outside the
-    // engine namespace — the manifest's own authority, still bounded by
-    // confinement and by the recorded-bytes checks at restore.
-    true
+    false
+}
+
+/// Whether `relative` names a harness catalog store destination at all —
+/// a settings file or a bundle-store `.json` — regardless of write mode.
+/// The legacy extras boundary uses it to keep a store path from
+/// masquerading as an extra under a mode its store never accepts.
+fn catalog_destination(relative: &Path) -> bool {
+    for harness_name in harnesses::NAMES {
+        let Some(harness) = harnesses::named(harness_name) else {
+            continue;
+        };
+        match &harness.surface {
+            HookSurface::Claude { file, .. }
+            | HookSurface::NamedBundle { file, .. }
+            | HookSurface::Flat { file, .. }
+            | HookSurface::Extension { file, .. }
+                if relative == Path::new(file) =>
+            {
+                return true;
+            }
+            HookSurface::ClaudeBundle { dir, .. } | HookSurface::FlatBundle { dir, .. }
+                if relative.parent() == Some(Path::new(dir))
+                    && relative.extension().is_some_and(|ext| ext == "json") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn ledger_relative(name: &str) -> PathBuf {
@@ -680,6 +750,19 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             schema: LEDGER_SCHEMA.to_owned(),
             name: bundle.name.clone(),
             artifacts,
+            // Install-time provenance — the manifest's declared extras —
+            // so uninstall can refuse an extra-artifact record this
+            // install could never have produced.
+            extras: Some(
+                bundle
+                    .artifacts
+                    .iter()
+                    .map(|artifact| LedgerExtra {
+                        path: artifact.path.to_string_lossy().into_owned(),
+                        mode: artifact.mode.clone(),
+                    })
+                    .collect(),
+            ),
         };
         // Park the record before the first host file changes — the crash
         // window keeps a rollback baseline instead of trusting
