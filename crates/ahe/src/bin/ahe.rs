@@ -24,7 +24,8 @@
 
 use ahe::check::check_program;
 use ahe::emit::emit;
-use ahe::eval::{run_program_with_deadline, State};
+use ahe::eval::{run_program_with_deadline, session_key, State};
+use ahe::lifecycle::Spec;
 use ahe::model::Program;
 use ahe::scope::Scope;
 use ahe::verdict::Verdict;
@@ -35,52 +36,65 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: ahe run --program P --harness H --event E --state-dir D \
-                     [--timeout-ms N] [--verdict PATH] [--scopes S]";
+                     [--timeout-ms N] [--verdict PATH] [--scopes S]\n       \
+                     ahe fire --binding B.json [--session ID] [--state-dir D]";
 
 fn arg(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
-fn state_path(dir: &str, session: &str) -> PathBuf {
-    // The session key comes from a semi-trusted payload field — whitelist
-    // filename characters so `../` can't escape --state-dir.
-    let safe: String = session
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe = if safe.is_empty() { "default" } else { &safe };
-    let mut p = PathBuf::from(dir);
-    p.push(format!("{safe}.json"));
-    p
-}
-
-fn load_state(dir: &str, session: &str) -> State {
-    let path = state_path(dir, session);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return State::default();
-    };
-    serde_json::from_str::<State>(&text).unwrap_or_else(|e| {
-        eprintln!(
-            "state file {} is corrupt ({e}); starting fresh",
-            path.display()
-        );
-        State::default()
+fn stdin_payload() -> Value {
+    let mut stdin = String::new();
+    std::io::stdin().read_to_string(&mut stdin).unwrap_or(0);
+    serde_json::from_str(&stdin).unwrap_or_else(|_| {
+        let mut o = Map::new();
+        o.insert("_unparsed".into(), stdin.into());
+        Value::Object(o)
     })
 }
 
-fn save_state(dir: &str, session: &str, s: &State) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let v = serde_json::to_value(s).map_err(std::io::Error::other)?;
-    // Atomic: write-tmp-then-rename (Assumption A1's durability side).
-    let tmp = state_path(dir, &format!(".{session}.tmp"));
-    std::fs::write(&tmp, v.to_string())?;
-    std::fs::rename(tmp, state_path(dir, session))
+/// `ahe fire` — the shim installed lifecycle bindings invoke: load the
+/// spec, gate on condition + guard, perform the bound reaction and print
+/// the resulting contract. Invocation errors exit 2; a guarded or failed
+/// delivery is a fail-open `{}` with diagnostics on stderr.
+fn fire(args: &[String]) -> ! {
+    let Some(binding_path) = arg(args, "--binding") else {
+        eprintln!("missing required --binding");
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    };
+    let text = std::fs::read_to_string(&binding_path).unwrap_or_else(|e| {
+        eprintln!("cannot read {binding_path}: {e}");
+        std::process::exit(2)
+    });
+    let spec = Spec::from_json(&text).unwrap_or_else(|e| {
+        eprintln!("binding {binding_path} does not parse: {e}");
+        std::process::exit(2)
+    });
+    if spec.schema != ahe::lifecycle::SPEC_SCHEMA {
+        eprintln!(
+            "binding {binding_path} has schema {:?}, expected {:?}",
+            spec.schema,
+            ahe::lifecycle::SPEC_SCHEMA
+        );
+        std::process::exit(2);
+    }
+    let payload = stdin_payload();
+    let session = arg(args, "--session").unwrap_or_else(|| session_key(&payload));
+    let outcome = ahe::lifecycle::fire(
+        &spec,
+        &payload,
+        &session,
+        arg(args, "--state-dir").as_deref(),
+    );
+    for d in &outcome.diagnostics {
+        eprintln!("{d}");
+    }
+    if let Some(skip) = outcome.skipped {
+        eprintln!("binding {} skipped: {skip:?}", spec.binding.name);
+    }
+    println!("{}", outcome.contract);
+    std::process::exit(0);
 }
 
 /// `--timeout-ms` is optional; zero and non-numbers are invocation errors
@@ -140,9 +154,13 @@ fn write_verdict_or_exit(path: Option<&str>, verdict: &Verdict) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) != Some("run") {
-        eprintln!("{USAGE}");
-        std::process::exit(2);
+    match args.get(1).map(String::as_str) {
+        Some("fire") => fire(&args),
+        Some("run") => {}
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
     }
     let (Some(prog_path), Some(harness), Some(event_s), Some(dir)) = (
         arg(&args, "--program"),
@@ -176,47 +194,8 @@ fn main() {
         }
     };
 
-    let mut stdin = String::new();
-    std::io::stdin().read_to_string(&mut stdin).unwrap_or(0);
-    let payload: Value = serde_json::from_str(&stdin).unwrap_or_else(|_| {
-        let mut o = Map::new();
-        o.insert("_unparsed".into(), stdin.into());
-        Value::Object(o)
-    });
-    // Session key: hosts spell it differently — coalesce the known key
-    // spellings plus their nested-object fallbacks.
-    let session = [
-        "session_id",
-        "sessionId",
-        "conversation_id",
-        "conversationId",
-        "thread_id",
-        "threadId",
-        "chat_id",
-        "chatId",
-        "id",
-    ]
-    .iter()
-    .find_map(|k| {
-        payload
-            .get(k)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    })
-    .map(str::to_string)
-    .or_else(|| {
-        ["session", "conversation", "thread", "chat"]
-            .iter()
-            .find_map(|k| {
-                payload.get(k).and_then(|sub| {
-                    sub.get("id")
-                        .or_else(|| sub.get("session_id"))
-                        .and_then(Value::as_str)
-                })
-            })
-            .map(str::to_string)
-    })
-    .unwrap_or_else(|| "default".into());
+    let payload = stdin_payload();
+    let session = session_key(&payload);
 
     let prog = match Program::from_json(&std::fs::read_to_string(&prog_path).unwrap_or_else(|e| {
         eprintln!("cannot read {prog_path}: {e}");
@@ -244,7 +223,7 @@ fn main() {
         eprintln!("check: {err}"); // ill-formed program: report, still run —
     } // hook semantics prefer degrade-over-deny at invocation time.
 
-    let mut state = load_state(&dir, &session);
+    let mut state = State::load(Path::new(&dir), &session);
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let rsp = run_program_with_deadline(&prog, event, &payload, &mut state, deadline);
 
@@ -308,7 +287,7 @@ fn main() {
             return;
         }
     };
-    if let Err(e) = save_state(&dir, &session, &state) {
+    if let Err(e) = state.save(Path::new(&dir), &session) {
         eprintln!("state save failed: {e}");
     }
     // Perform the returned intents: journal lines append, spawns detach.

@@ -72,12 +72,23 @@ One `ahe` crate contains the shared library modules and the CLI:
   foreign edits survive, and repeated uninstall is a no-op. Installation
   coverage is not runtime action support — `caps` stays authoritative for
   DSL actions
+- `lifecycle` — business-neutral lifecycle pushdown: a `Binding` couples
+  any install event (session end, idle, turn end, the pre/post family)
+  with an arbitrary caller `Reaction` (command / prompt / JSON-RPC / HTTP),
+  an idempotent `Guard` (once-per-session token, per-key fence, re-entry
+  counter bound) and an optional incremental `condition` over session
+  state. `lifecycle::plan` lowers a set to spec artifacts under
+  `.ahe/lifecycle/` plus an `ahe fire` store entry; `lifecycle::bundle`
+  rides the bundle ledger for residue-free uninstall; and
+  `lifecycle::capabilities` answers per-event support with a degradation
+  fallback when a point is not carried
 - `verdict` — the versioned host-independent conclusion (`ahe.verdict.v1`):
   delivered decision, block reasons, violations, emission/timeout state
-- `bin/ahe` — the invocation entrypoint: stdin payload → run → contract
-  JSON on stdout; state persists per session under `--state-dir`; optional
-  `--timeout-ms` bounds evaluation and `--verdict` writes the structured
-  conclusion atomically
+- `bin/ahe` — the invocation entrypoints: `ahe run` (stdin payload → run →
+  contract JSON on stdout; state persists per session under `--state-dir`;
+  optional `--timeout-ms` bounds evaluation and `--verdict` writes the
+  structured conclusion atomically) and `ahe fire` (the installed-shim
+  subcommand lifecycle bindings invoke)
 
 ## Install
 
@@ -124,6 +135,27 @@ reason travel in the contract/verdict, not in the process status.
 
 `examples/memory-distill.json` is a complete real-world hook program
 (incremental memory distillation) expressed in the DSL.
+
+### Lifecycle pushdown — `ahe fire`
+
+`lifecycle::plan` installs caller-bound reactions onto a harness's hook
+store as `ahe fire` invocations pointing at spec files under
+`.ahe/lifecycle/`:
+
+```
+ahe fire --binding "$HOME/.ahe/lifecycle/<set>-<harness>-<name>.json" \
+    [--session ID] [--state-dir DIR] < event.json
+```
+
+The shim counts the delivery, evaluates the binding's incremental
+condition against payload + session state, claims its guard token
+(once-per-session / per-key / re-entry bound) atomically, then performs
+the bound reaction — a command whose stdout passes through as the
+contract, a prompt lowered through the emit matrix, or a JSON-RPC/HTTP
+call. Guarded or failed deliveries are a fail-open `{}` with diagnostics
+on stderr, never a broken hook chain. `lifecycle::capabilities(harness)`
+reports per-event pushdown support plus a degradation fallback for points
+a store does not carry.
 
 ## Run and verify
 

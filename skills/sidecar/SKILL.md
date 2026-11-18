@@ -45,6 +45,13 @@ ahe run --program program.json --harness devin --event stop \
   predicates → `allow`/`deny`/`defer`/`forward`, optional `on_unevaluable`
   degradation); rulings join the program's response before emission and an
   unparseable file exits 2.
+- `ahe fire --binding spec.json [--session ID] [--state-dir DIR]` is the
+  installed-shim subcommand `ahe::lifecycle` bindings point at: it applies
+  the spec's condition + idempotent guard (once-per-session/per-key/at-most
+  token files under `<state>/lifecycle-tokens/<session>/`), then performs
+  the bound command/prompt/rpc/http reaction. Guarded or failed deliveries
+  print `{}` with exit 0; a spec that does not read, parse or match
+  `ahe.lifecycle.v1` exits 2.
 - Refused emission prints `{}` and returns successful process status
   (fail-open), without saving State or executing returned journal/spawn
   effects. Run children may already have executed during evaluation;

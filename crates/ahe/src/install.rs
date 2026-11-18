@@ -25,13 +25,87 @@ pub enum HookEvent {
     UserPromptSubmit,
     PreToolUse,
     PostToolUse,
+    PostToolUseFailure,
+    PermissionRequest,
+    /// Turn end — once per turn, not once per session (Claude `Stop`,
+    /// Cursor `stop`, Copilot `agentStop`).
     Stop,
+    StopFailure,
     SubagentStart,
     SubagentStop,
-    PermissionRequest,
     Notification,
+    /// Before context compaction (Claude `PreCompact`).
+    PreCompaction,
     /// After context compaction completes (Devin `PostCompaction`).
     PostCompaction,
+    /// Session went idle (opencode `session.idle`).
+    Idle,
+    /// A teammate/subagent went idle (Claude `TeammateIdle`).
+    TeammateIdle,
+    /// Cursor's shell-command pre-gate (`beforeShellExecution`).
+    PreShellExec,
+    /// Cursor's MCP-call pre-gate (`beforeMCPExecution`).
+    PreMcpExec,
+    /// Fires after each agent response (Cursor `afterAgentResponse`,
+    /// Antigravity `PostInvocation`).
+    PostAgentResponse,
+}
+
+impl HookEvent {
+    /// Every installable lifecycle event, in declaration order — the same
+    /// union [`crate::HookEvent::ALL`] carries at runtime, so a binding can
+    /// name any point the DSL knows.
+    pub const ALL: &'static [HookEvent] = &[
+        HookEvent::SessionStart,
+        HookEvent::SessionEnd,
+        HookEvent::UserPromptSubmit,
+        HookEvent::PreToolUse,
+        HookEvent::PostToolUse,
+        HookEvent::PostToolUseFailure,
+        HookEvent::PermissionRequest,
+        HookEvent::Stop,
+        HookEvent::StopFailure,
+        HookEvent::SubagentStart,
+        HookEvent::SubagentStop,
+        HookEvent::Notification,
+        HookEvent::PreCompaction,
+        HookEvent::PostCompaction,
+        HookEvent::Idle,
+        HookEvent::TeammateIdle,
+        HookEvent::PreShellExec,
+        HookEvent::PreMcpExec,
+        HookEvent::PostAgentResponse,
+    ];
+}
+
+impl From<HookEvent> for crate::HookEvent {
+    /// The install and runtime enums carry the same lifecycle union; the
+    /// kebab-case install spelling and the snake_case DSL spelling are two
+    /// names for one event.
+    fn from(event: HookEvent) -> crate::HookEvent {
+        use crate::HookEvent as Dsl;
+        match event {
+            HookEvent::SessionStart => Dsl::SessionStart,
+            HookEvent::SessionEnd => Dsl::SessionEnd,
+            HookEvent::UserPromptSubmit => Dsl::UserPromptSubmit,
+            HookEvent::PreToolUse => Dsl::PreToolUse,
+            HookEvent::PostToolUse => Dsl::PostToolUse,
+            HookEvent::PostToolUseFailure => Dsl::PostToolUseFailure,
+            HookEvent::PermissionRequest => Dsl::PermissionRequest,
+            HookEvent::Stop => Dsl::Stop,
+            HookEvent::StopFailure => Dsl::StopFailure,
+            HookEvent::SubagentStart => Dsl::SubagentStart,
+            HookEvent::SubagentStop => Dsl::SubagentStop,
+            HookEvent::Notification => Dsl::Notification,
+            HookEvent::PreCompaction => Dsl::PreCompaction,
+            HookEvent::PostCompaction => Dsl::PostCompaction,
+            HookEvent::Idle => Dsl::Idle,
+            HookEvent::TeammateIdle => Dsl::TeammateIdle,
+            HookEvent::PreShellExec => Dsl::PreShellExec,
+            HookEvent::PreMcpExec => Dsl::PreMcpExec,
+            HookEvent::PostAgentResponse => Dsl::PostAgentResponse,
+        }
+    }
 }
 
 /// What a hook is for. Dialects that cannot implement the requested intent
@@ -83,7 +157,10 @@ impl HookEvent {
     /// Native key in the Claude-dialect hook store (Claude Code, Codex,
     /// Devin, Command Code, Grok). Exposed so the freshness audit can check
     /// the installation key against the upstream sheet, not just the JSON
-    /// rendering.
+    /// rendering. Where the dialect renames an event per host this returns
+    /// the Claude spelling; Devin's `PostCompaction` divergence is carried
+    /// by its own descriptor, which never declares [`HookEvent::PreCompaction`]
+    /// or shares Claude's `PostCompact` row.
     pub fn claude_name(self) -> &'static str {
         match self {
             HookEvent::SessionStart => "SessionStart",
@@ -91,12 +168,24 @@ impl HookEvent {
             HookEvent::UserPromptSubmit => "UserPromptSubmit",
             HookEvent::PreToolUse => "PreToolUse",
             HookEvent::PostToolUse => "PostToolUse",
+            HookEvent::PostToolUseFailure => "PostToolUseFailure",
+            HookEvent::PermissionRequest => "PermissionRequest",
             HookEvent::Stop => "Stop",
+            HookEvent::StopFailure => "StopFailure",
             HookEvent::SubagentStart => "SubagentStart",
             HookEvent::SubagentStop => "SubagentStop",
-            HookEvent::PermissionRequest => "PermissionRequest",
             HookEvent::Notification => "Notification",
+            HookEvent::PreCompaction => "PreCompact",
+            // Devin's store uses the full name; Claude's uses PostCompact —
+            // the listed surface cannot spell both, so the declaration
+            // keeps the reviewed Devin key and Claude's compaction hooks
+            // stay undeclared rather than drifting.
             HookEvent::PostCompaction => "PostCompaction",
+            HookEvent::Idle => "Idle",
+            HookEvent::TeammateIdle => "TeammateIdle",
+            HookEvent::PreShellExec => "PreShellExec",
+            HookEvent::PreMcpExec => "PreMcpExec",
+            HookEvent::PostAgentResponse => "PostAgentResponse",
         }
     }
 }

@@ -187,6 +187,7 @@ fn cursor_flat_store_maps_the_prompt_event() {
         &[
             hook(HookEvent::UserPromptSubmit, "route.sh"),
             hook(HookEvent::PreToolUse, "guard.sh"),
+            hook(HookEvent::SessionEnd, "end.sh"),
         ],
     );
     let artifact = plan
@@ -197,12 +198,14 @@ fn cursor_flat_store_maps_the_prompt_event() {
     let doc: serde_json::Value = serde_json::from_str(&artifact.content).unwrap();
     assert_eq!(doc["version"], 1);
     assert_eq!(doc["hooks"]["beforeSubmitPrompt"][0]["command"], "route.sh");
+    assert_eq!(doc["hooks"]["preToolUse"][0]["command"], "guard.sh");
     assert_eq!(
         support(&plan, "hooks.user-prompt-submit"),
         Some(Support::Adapted)
     );
+    assert_eq!(support(&plan, "hooks.pre-tool-use"), Some(Support::Adapted));
     assert_eq!(
-        support(&plan, "hooks.pre-tool-use"),
+        support(&plan, "hooks.session-end"),
         Some(Support::Unsupported)
     );
 }

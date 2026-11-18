@@ -50,6 +50,12 @@ pub struct Bundle {
     pub targets: Vec<String>,
     /// Capability declarations shared by every target.
     pub hooks: Vec<HookDecl>,
+    /// Extra target-independent artifacts the bundle owns outright —
+    /// binding specs, generated scripts or other files the lowered hooks
+    /// reference. They ride the same conflict report, ledger and
+    /// residue-free uninstall as adapted hook artifacts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<Artifact>,
 }
 
 /// A bundle name becomes a ledger file name, so it must be filename-safe:
@@ -93,6 +99,15 @@ impl Bundle {
         if let Err(message) = super::validate(&self.hooks) {
             issues.push(message.to_owned());
         }
+        let mut artifact_paths = BTreeSet::new();
+        for artifact in &self.artifacts {
+            if !artifact_paths.insert(artifact.path.clone()) {
+                issues.push(format!(
+                    "duplicate bundle artifact {}",
+                    artifact.path.display()
+                ));
+            }
+        }
         let mut hooks = BTreeSet::new();
         for hook in &self.hooks {
             if !hooks.insert((
@@ -130,6 +145,7 @@ impl Bundle {
                     note: entry.note,
                 }));
         }
+        plan.artifacts.extend(self.artifacts.iter().cloned());
         Ok(plan)
     }
 }

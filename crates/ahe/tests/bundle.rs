@@ -21,6 +21,7 @@ fn bundle(name: &str, targets: &[&str], hooks: Vec<HookDecl>) -> Bundle {
         name: name.to_owned(),
         targets: targets.iter().map(|target| target.to_string()).collect(),
         hooks,
+        artifacts: Vec::new(),
     }
 }
 
@@ -128,6 +129,7 @@ fn bundle_validation_reports_every_manifest_issue() {
             hook(HookEvent::Stop, "a.sh"),
             hook(HookEvent::Stop, "a.sh"),
         ],
+        artifacts: Vec::new(),
     };
     let issues = invalid.validate();
     assert!(issues.iter().any(|i| i.contains("unsafe")), "{issues:?}");
@@ -150,11 +152,13 @@ fn bundle_validation_reports_every_manifest_issue() {
             name: "x".to_owned(),
             targets: vec![],
             hooks: vec![hook(HookEvent::Stop, "a.sh")],
+            artifacts: Vec::new(),
         },
         Bundle {
             name: "x".to_owned(),
             targets: vec!["claude".to_owned()],
             hooks: vec![],
+            artifacts: Vec::new(),
         },
     ] {
         assert!(!broken.validate().is_empty());

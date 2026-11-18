@@ -29,6 +29,85 @@ pub struct State {
     pub fired: BTreeSet<String>,
 }
 
+/// The session key a payload carries — hosts spell it differently, so the
+/// known spellings and their nested-object fallbacks coalesce here. Shared
+/// by `ahe run` and `ahe fire`: both persist state under the same key.
+pub fn session_key(p: &Value) -> String {
+    [
+        "session_id",
+        "sessionId",
+        "conversation_id",
+        "conversationId",
+        "thread_id",
+        "threadId",
+        "chat_id",
+        "chatId",
+        "id",
+    ]
+    .iter()
+    .find_map(|k| p.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+    .map(str::to_string)
+    .or_else(|| {
+        ["session", "conversation", "thread", "chat"]
+            .iter()
+            .find_map(|k| {
+                p.get(k).and_then(|sub| {
+                    sub.get("id")
+                        .or_else(|| sub.get("session_id"))
+                        .and_then(Value::as_str)
+                })
+            })
+            .map(str::to_string)
+    })
+    .unwrap_or_else(|| "default".into())
+}
+
+impl State {
+    /// `<dir>/<session>.json` — the session key comes from a semi-trusted
+    /// payload field, so filename-hostile characters are whitelisted to
+    /// `_` and `../` can never escape the state directory.
+    pub fn path_in(dir: &std::path::Path, session: &str) -> std::path::PathBuf {
+        let safe: String = session
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe = if safe.is_empty() { "default" } else { &safe };
+        dir.join(format!("{safe}.json"))
+    }
+
+    /// Load the persisted session state; a missing or corrupt file starts
+    /// fresh — a torn read never aborts an event invocation.
+    pub fn load(dir: &std::path::Path, session: &str) -> State {
+        let path = State::path_in(dir, session);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return State::default();
+        };
+        serde_json::from_str::<State>(&text).unwrap_or_else(|e| {
+            eprintln!(
+                "state file {} is corrupt ({e}); starting fresh",
+                path.display()
+            );
+            State::default()
+        })
+    }
+
+    /// Persist atomically (temp + rename): a crashed invocation never
+    /// half-writes a checkpoint.
+    pub fn save(&self, dir: &std::path::Path, session: &str) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let v = serde_json::to_value(self).map_err(std::io::Error::other)?;
+        let tmp = dir.join(format!(".{}.tmp", std::process::id()));
+        std::fs::write(&tmp, v.to_string())?;
+        std::fs::rename(tmp, State::path_in(dir, session))
+    }
+}
+
 /// Join order is significant: `Block` outranks `Forward`, which outranks
 /// `Defer`, which outranks `Approve`. Deny stays absorbing; an external
 /// escalation outranks a local suspension because the validator can still

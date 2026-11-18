@@ -12,14 +12,25 @@ The crate carries two distinct contracts — do not conflate them:
   lowered onto a harness's hook-output contract. Events are snake_case
   (`ahe::HookEvent`); per-harness DSL support lives in `caps`.
 - **Installation** — a hook *command* is declared once
-  (`ahe::install::HookDecl`, kebab-case `install::HookEvent`) and
-  `install::adapt` lowers it onto a harness's hook *store*
-  (`install::HookSurface`, catalogued in `install::harnesses`) as
-  user-home-relative config/extension artifacts plus a support report.
+  (`ahe::install::HookDecl`, kebab-case `install::HookEvent` — the same
+  19-point lifecycle union the DSL carries) and `install::adapt` lowers it
+  onto a harness's hook *store* (`install::HookSurface`, catalogued in
+  `install::harnesses`) as user-home-relative config/extension artifacts
+  plus a support report.
+- **Lifecycle bindings** — `ahe::lifecycle` sits on the installation
+  contract: a `Binding` pairs any union event with a caller `Reaction`
+  (`command`, `prompt`, `rpc`, `http`), an idempotent `Guard` and an
+  optional incremental `condition`. `lifecycle::plan` lowers a set into
+  spec artifacts (`ahe.lifecycle.v1` under `.ahe/lifecycle/`) plus `ahe
+  fire` store entries through `adapt`; `lifecycle::bundle` carries the
+  same lowering through `install::Bundle` so spec files ride the
+  install/uninstall ledger.
 
 Installing a command is coverage of a store, not a claim that the harness
 enforces DSL actions — `caps` stays the only authority for runtime action
-support.
+support. `lifecycle::capabilities(harness)` is the analogous query for
+pushdown: one row per lifecycle event with the native store key or a
+degradation fallback when the point is not carried.
 
 ## SDK — embed the crate
 
@@ -175,6 +186,42 @@ jq -r 'if .blocked then "block: \(.reasons | join("; "))"
 command shape, structured block/allow reasons, bounded fail-open timeout,
 and structured emitter refusal — all with `exit 0` and without inferring the
 decision from the process status.
+
+## Lifecycle shim — ahe fire
+
+The store entries `lifecycle::plan`/`lifecycle::bundle` install invoke one
+shim subcommand per delivered event:
+
+```sh
+ahe fire --binding "$HOME/.ahe/lifecycle/<set>-<harness>-<name>.json" \
+    [--session ID] [--state-dir DIR] < event.json
+```
+
+The spec (`ahe.lifecycle.v1`) records the binding and the install-time
+context — harness (prompt reactions lower through `emit` at fire time)
+and state directory (`~`/`$HOME` prefixes expand). One invocation:
+
+1. loads the session `State` shared with `ahe run` and increments the
+   binding's `lifecycle.<set>.<name>.seen` counter;
+2. evaluates the optional `condition` — a DSL `Expr` over payload + state,
+   so conditions gate on increments (seen/fired counters, checkpoints)
+   without a new mechanism;
+3. claims the guard atomically (`create_new` token files under
+   `<state>/lifecycle-tokens/<session>/`): `once-per-session`, `once-per
+   {key}` (caller-defined idempotency dimension, e.g. per `prompt_id`
+   turn), `at-most {n}` (re-entry counter bound), or `every`;
+4. performs the reaction — `command` runs through the platform shell with
+   the payload on stdin and its stdout passes through as the contract,
+   `prompt` emits the inject contract, `rpc`/`http` POST the declared
+   payload via `curl`;
+5. increments `lifecycle.<set>.<name>.fired`, stamps the `last` checkpoint
+   and saves state.
+
+An unreadable/unparseable spec or a foreign schema exits **2**; a guarded,
+condition-false or failed delivery prints diagnostics and **`{}`** with
+`exit 0` — the same fail-open contract as `ahe run`. The reaction's own
+contract output (command stdout, prompt inject) reaches the host; pure
+side-effect reactions emit `{}`.
 
 ## Skills
 

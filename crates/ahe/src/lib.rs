@@ -16,6 +16,7 @@ pub mod emit;
 pub mod eval;
 pub mod freshness;
 pub mod install;
+pub mod lifecycle;
 pub mod model;
 pub mod scope;
 pub mod verdict;
