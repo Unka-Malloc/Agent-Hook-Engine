@@ -69,7 +69,7 @@ fn run_lowers_a_stop_hook_onto_the_devin_surface() {
         serde_json::from_str(stdout.trim()).expect("stdout is JSON contract");
     assert!(contract.is_object());
     assert!(
-        state_dir.join("s1.json").exists(),
+        state_dir.join(".ahe-state/s-s1.json").exists(),
         "session state not persisted"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -359,7 +359,7 @@ fn session_id_encoding_never_collides_two_sessions() {
     assert_eq!(c1, 0, "stderr: {e1}");
     let (c2, _o2, e2) = run("a%2Fb");
     assert_eq!(c2, 0, "stderr: {e2}");
-    let files: Vec<_> = std::fs::read_dir(&state_dir)
+    let files: Vec<_> = std::fs::read_dir(state_dir.join(".ahe-state"))
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -406,7 +406,7 @@ fn read_only_events_do_not_rewrite_session_state() {
     };
     let (c1, _o1, e1) = run();
     assert_eq!(c1, 0, "stderr: {e1}");
-    let state_file = state_dir.join("s1.json");
+    let state_file = state_dir.join(".ahe-state/s-s1.json");
     let first = std::fs::metadata(&state_file).unwrap();
     let (c2, _o2, e2) = run();
     assert_eq!(c2, 0, "stderr: {e2}");

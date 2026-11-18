@@ -21,9 +21,9 @@
 //!   uninstall is a no-op.
 
 use super::apply::{
-    apply_plan_prepared, confined_path, list_confined, metadata_confined, parse_document,
-    prepare_targets, read_confined, remove_confined, render_document, with_trailing_newline,
-    write_confined, PreparedTarget,
+    apply_plan_prepared, list_confined, parse_document, prepare_targets, read_confined,
+    read_stat_confined, remove_confined, remove_dir_confined, render_document,
+    with_trailing_newline, write_confined, PreparedTarget,
 };
 use super::{
     adapt, harnesses, scope_relative, Artifact, HookDecl, HookSurface, InstallationPlan,
@@ -33,7 +33,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -333,6 +332,17 @@ struct LedgerArtifact {
     /// recorded `original` and `fragment` rebuild it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contributions: Option<Value>,
+    /// Durable applied ownership — whether this install's apply actually
+    /// wrote the file. `Some(true)` the recorded apply wrote it;
+    /// `Some(false)` the file was already in the requested state at a
+    /// first install, so it was never ours; `None` means ownership is
+    /// unprovable — a resumed install found the file already in state and
+    /// an earlier interrupted attempt is indistinguishable from an
+    /// independent matching write, as is a ledger recorded before this
+    /// field existed. Restore preserves and reports unprovable files
+    /// rather than claiming them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied: Option<bool>,
 }
 
 /// One manifest-declared extra artifact, recorded at install time — the
@@ -542,12 +552,29 @@ fn ledger_path(root: &Path, name: &str) -> PathBuf {
     root.join(ledger_relative(name))
 }
 
-/// Whether a ledger record is an engine-owned file: a regular file the
-/// current owner owns, readable and writable by nobody else. A record a
-/// wider audience could have written or replaced cannot authorize
-/// restores or deletes — its content is checked, but its *custody* must
-/// also be the engine's before it may speak at all.
-fn ledger_provenance(root: &Path, relative: &Path) -> bool {
+/// What a ledger record read proved about its own custody.
+enum LedgerRead {
+    /// No record at this path.
+    Missing,
+    /// The record is an engine-owned file and these are its bytes — the
+    /// provenance check and the read ran on the same open handle, so a
+    /// name swapped between a check and a use cannot let a different file
+    /// authorize restores or deletes.
+    Trusted(String),
+    /// A record exists but fails the custody check: a wider audience
+    /// could have written or replaced it, so its content is never parsed.
+    Untrusted,
+}
+
+/// Read a ledger record and prove its custody on the same open handle: a
+/// regular file the current owner owns, readable and writable by nobody
+/// else. A record a wider audience could have written or replaced cannot
+/// authorize restores or deletes — its content is checked, but its
+/// *custody* must also be the engine's before it may speak at all.
+fn read_ledger_record(root: &Path, relative: &Path) -> io::Result<LedgerRead> {
+    let Some((meta, text)) = read_stat_confined(root, relative)? else {
+        return Ok(LedgerRead::Missing);
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -555,21 +582,22 @@ fn ledger_provenance(root: &Path, relative: &Path) -> bool {
         extern "C" {
             fn geteuid() -> u32;
         }
-        let Ok(meta) = metadata_confined(root, relative) else {
-            return false;
-        };
-        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
-            return false;
-        }
         // SAFETY: geteuid has no failure mode.
-        meta.uid() == unsafe { geteuid() }
+        let owned = meta.is_file()
+            && meta.permissions().mode() & 0o077 == 0
+            && meta.uid() == unsafe { geteuid() };
+        return Ok(if owned {
+            LedgerRead::Trusted(text)
+        } else {
+            LedgerRead::Untrusted
+        });
     }
-    #[cfg(not(unix))]
-    {
-        metadata_confined(root, relative)
-            .map(|meta| meta.is_file())
-            .unwrap_or(false)
-    }
+    #[allow(unreachable_code)]
+    Ok(if meta.is_file() {
+        LedgerRead::Trusted(text)
+    } else {
+        LedgerRead::Untrusted
+    })
 }
 
 /// Every installed bundle's ledger, loaded once per operation so the
@@ -588,10 +616,11 @@ fn load_ledgers(root: &Path) -> Vec<Ledger> {
         .into_iter()
         .filter(|name| Path::new(name).extension().is_some_and(|ext| ext == "json"))
         .map(|name| Path::new(LEDGER_DIR).join(name))
-        .filter(|relative| ledger_provenance(root, relative))
         .filter_map(|relative| {
+            let LedgerRead::Trusted(text) = read_ledger_record(root, &relative).ok()? else {
+                return None;
+            };
             let name = relative.file_stem()?.to_str()?.to_owned();
-            let text = read_confined(root, &relative).ok()??;
             parse_ledger(&text, &name).ok()
         })
         .collect()
@@ -613,18 +642,19 @@ fn parse_ledger(text: &str, name: &str) -> Result<Ledger, String> {
 /// provenance contract as a committed ledger.
 fn load_pending(root: &Path, name: &str) -> io::Result<Option<Ledger>> {
     let relative = pending_relative(name);
-    let Some(text) = read_confined(root, &relative)? else {
-        return Ok(None);
+    let text = match read_ledger_record(root, &relative)? {
+        LedgerRead::Missing => return Ok(None),
+        LedgerRead::Trusted(text) => text,
+        LedgerRead::Untrusted => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "pending bundle record {} is not an owner-only engine file",
+                    relative.display()
+                ),
+            ))
+        }
     };
-    if !ledger_provenance(root, &relative) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "pending bundle record {} is not an owner-only engine file",
-                relative.display()
-            ),
-        ));
-    }
     parse_ledger(&text, name).map(Some).map_err(|message| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -776,7 +806,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         let committed = ledgers.iter().find(|ledger| ledger.name == bundle.name);
         let reinstalled = committed.is_some_and(|ledger| ledger.fingerprint() == fingerprint);
 
-        let ledger = if let Some(pending) = pending.filter(|_| resume) {
+        let mut ledger = if let Some(pending) = pending.filter(|_| resume) {
             pending
         } else if reinstalled {
             // The committed ledger holds the pre-first-install originals —
@@ -801,6 +831,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                     fragment: artifact.content.clone(),
                     original: original.clone(),
                     contributions: contributions(artifact, original.as_deref(), state.doc.as_ref()),
+                    applied: None,
                 });
             }
             let ledger = Ledger {
@@ -846,6 +877,23 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             }
             result => result.map_err(InstallError::Apply)?,
         };
+        // Durable applied ownership: which files this install's apply
+        // actually wrote. A first install leaves `Some(false)` on files it
+        // never had to touch; a resumed install that found a file already
+        // in state cannot prove ownership — an earlier interrupted
+        // attempt and an independent matching write are indistinguishable
+        // — so the record stays `None` and restore preserves + reports
+        // rather than claiming a file it cannot prove it wrote. A resumed
+        // record that already carried evidence (a committed ledger parked
+        // by a crash knows what its apply wrote) keeps it.
+        for artifact in &mut ledger.artifacts {
+            let target = root.join(&artifact.path);
+            artifact.applied = if apply.changed.contains(&target) {
+                Some(true)
+            } else {
+                artifact.applied.or(if resume { None } else { Some(false) })
+            };
+        }
         if reinstalled {
             // A stray pending record means a previous commit crashed after
             // writing the ledger — clean it up and report idempotent success.
@@ -889,9 +937,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         }
         // Committed — the pending record's job is done.
         let _ = remove_confined(root, &pending_relative(&bundle.name));
-        if let Ok(pending_dir) = confined_path(root, Path::new(PENDING_DIR)) {
-            let _ = fs::remove_dir(&pending_dir);
-        }
+        let _ = remove_dir_confined(root, Path::new(PENDING_DIR));
         return Ok(InstallReport {
             name: bundle.name.clone(),
             reinstalled: false,
@@ -1067,36 +1113,48 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
     let ledger_file = ledger_path(root, name);
     let pending_file = root.join(pending_relative(name));
     // A committed ledger, or the pending record an interrupted install
-    // left — either records enough to undo what was written.
+    // left — either records enough to undo what was written. The
+    // provenance check and the read run on the same open handle, so the
+    // bytes that authorize restores are provably the inode that passed
+    // the custody check.
     let (record_relative, record_file, text) = {
-        match read_confined(root, &ledger_relative(name)).map_err(|source| {
+        let committed = read_ledger_record(root, &ledger_relative(name)).map_err(|source| {
             UninstallError::LedgerRead {
                 path: ledger_file.clone(),
                 source,
             }
-        })? {
-            Some(text) => (ledger_relative(name), ledger_file.clone(), text),
-            None => {
-                match read_confined(root, &pending_relative(name)).map_err(|source| {
-                    UninstallError::LedgerRead {
-                        path: pending_file.clone(),
-                        source,
+        })?;
+        match committed {
+            LedgerRead::Trusted(text) => (ledger_relative(name), ledger_file.clone(), text),
+            LedgerRead::Untrusted => {
+                return Err(UninstallError::UntrustedLedger {
+                    path: ledger_file.clone(),
+                    message: "ledger record is not an owner-only engine file".to_owned(),
+                })
+            }
+            LedgerRead::Missing => {
+                let pending =
+                    read_ledger_record(root, &pending_relative(name)).map_err(|source| {
+                        UninstallError::LedgerRead {
+                            path: pending_file.clone(),
+                            source,
+                        }
+                    })?;
+                match pending {
+                    LedgerRead::Trusted(text) => {
+                        (pending_relative(name), pending_file.clone(), text)
                     }
-                })? {
-                    Some(text) => (pending_relative(name), pending_file.clone(), text),
-                    None => return Ok(UninstallReport::default()),
+                    LedgerRead::Untrusted => {
+                        return Err(UninstallError::UntrustedLedger {
+                            path: pending_file.clone(),
+                            message: "pending record is not an owner-only engine file".to_owned(),
+                        })
+                    }
+                    LedgerRead::Missing => return Ok(UninstallReport::default()),
                 }
             }
         }
     };
-    // Provenance before content: a record a wider audience could have
-    // written cannot authorize restores or deletes at all.
-    if !ledger_provenance(root, &record_relative) {
-        return Err(UninstallError::UntrustedLedger {
-            path: record_file.clone(),
-            message: "ledger record is not an owner-only engine file".to_owned(),
-        });
-    }
     let ledger: Ledger =
         serde_json::from_str(&text).map_err(|error| UninstallError::LedgerParse {
             path: record_file.clone(),
@@ -1108,12 +1166,23 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
             message: format!("unrecognized ledger schema {:?}", ledger.schema),
         });
     }
+    let mut ledger = ledger;
     ledger
         .verify(name)
         .map_err(|message| UninstallError::UntrustedLedger {
             path: record_file.clone(),
             message,
         })?;
+    // A committed record predating the `applied` field implicitly proves
+    // every artifact was written — the older install committed its
+    // ledger only after a complete apply. A *pending* record without the
+    // field stays unprovable: its apply may never have run.
+    let committed_record = record_relative == ledger_relative(name);
+    for artifact in &mut ledger.artifacts {
+        if committed_record {
+            artifact.applied = artifact.applied.or(Some(true));
+        }
+    }
 
     let mut report = UninstallReport::default();
     let mut failures = Vec::new();
@@ -1147,17 +1216,11 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
     }
     // A crash between commit and pending removal can leave both — clean up.
     let _ = remove_confined(root, &pending_relative(name));
-    // Leave no empty state directories behind — `remove_dir` succeeds only
-    // when the directory is already empty.
-    if let Ok(bundles_dir) = confined_path(root, Path::new(LEDGER_DIR)) {
-        let _ = fs::remove_dir(&bundles_dir);
-    }
-    if let Ok(pending_dir) = confined_path(root, Path::new(PENDING_DIR)) {
-        let _ = fs::remove_dir(&pending_dir);
-    }
-    if let Ok(state_dir) = confined_path(root, Path::new(super::ENGINE_NAMESPACE)) {
-        let _ = fs::remove_dir(&state_dir);
-    }
+    // Leave no empty state directories behind — anchored `remove_dir`
+    // succeeds only when the directory is already empty.
+    let _ = remove_dir_confined(root, Path::new(LEDGER_DIR));
+    let _ = remove_dir_confined(root, Path::new(PENDING_DIR));
+    let _ = remove_dir_confined(root, Path::new(super::ENGINE_NAMESPACE));
     Ok(report)
 }
 
@@ -1181,15 +1244,24 @@ fn restore_artifact(
         WriteMode::Create => {
             let applied = with_trailing_newline(&artifact.fragment);
             match (current, artifact.original.as_deref()) {
+                // The install never wrote this file — nothing to undo.
+                _ if artifact.applied == Some(false) => Ok(Outcome::Unchanged),
                 (None, _) => Ok(Outcome::Unchanged),
-                // Still exactly what install wrote — safe to revert.
-                (Some(current), _) if current == applied => match artifact.original.as_deref() {
-                    Some(original) => write_confined(root, relative, original)
-                        .map(|()| Outcome::Restored)
-                        .map_err(|error| error.to_string()),
-                    None => remove_confined(root, relative)
-                        .map(|()| Outcome::Removed)
-                        .map_err(|error| error.to_string()),
+                // Still exactly what install wrote — safe to revert, but
+                // only when applied ownership is recorded: an unprovable
+                // record (a resumed install that found these bytes already
+                // in place) preserves and reports instead of removing a
+                // file that may be an independent matching write.
+                (Some(current), _) if current == applied => match artifact.applied {
+                    None => Ok(Outcome::Conflict),
+                    Some(_) => match artifact.original.as_deref() {
+                        Some(original) => write_confined(root, relative, original)
+                            .map(|()| Outcome::Restored)
+                            .map_err(|error| error.to_string()),
+                        None => remove_confined(root, relative)
+                            .map(|()| Outcome::Removed)
+                            .map_err(|error| error.to_string()),
+                    },
                 },
                 // Back at the pre-install bytes already.
                 (Some(current), Some(original)) if current == original => Ok(Outcome::Unchanged),
@@ -1234,6 +1306,17 @@ fn restore_artifact(
                 restore_document(&current_value, at, &contributions, original_value.as_ref());
             if restored == current_value {
                 return Ok(Outcome::Unchanged);
+            }
+            // The install never wrote this document, or cannot prove it
+            // did — removing recorded contributions now could take
+            // host-supplied entries with them, so the document is
+            // preserved and reported.
+            if artifact.applied != Some(true) {
+                return Ok(if artifact.applied == Some(false) {
+                    Outcome::Unchanged
+                } else {
+                    Outcome::Conflict
+                });
             }
             match (artifact.original.as_deref(), original_value.as_ref()) {
                 (Some(original_text), Some(original_value)) if restored == *original_value => {
@@ -1345,9 +1428,20 @@ fn restore_node(current: &Value, fragment: &Value, original: Option<&Value>) -> 
             }
         }
         (Value::Array(current_items), Value::Array(fragment_items)) => {
+            // Multiset subtraction: each contributed item claims one
+            // occurrence, so an equal entry the host added after the
+            // install survives — the restore removes no more occurrences
+            // than the installation contributed.
+            let mut remaining = fragment_items.to_vec();
             let kept: Vec<Value> = current_items
                 .iter()
-                .filter(|item| !fragment_items.contains(item))
+                .filter(|item| match remaining.iter().position(|f| f == *item) {
+                    Some(index) => {
+                        remaining.remove(index);
+                        false
+                    }
+                    None => true,
+                })
                 .cloned()
                 .collect();
             if kept.is_empty() && original.is_none() {

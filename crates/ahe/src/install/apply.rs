@@ -463,22 +463,6 @@ mod anchored {
         Ok(dir)
     }
 
-    /// `fstat` through the anchored no-follow open — provenance checks
-    /// read the inode the confined chain resolved, never a swapped name.
-    pub(super) fn metadata_beneath(root: &Path, relative: &Path) -> io::Result<fs::Metadata> {
-        let (parent, name) = split(relative)?;
-        let dir = open_beneath(root, &parent, false)?;
-        let fd = unsafe {
-            openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                oflags::RDONLY | oflags::NOFOLLOW | oflags::CLOEXEC,
-                0,
-            )
-        };
-        from_fd(fd)?.metadata()
-    }
-
     /// `readdir` needs the raw `dirent` — layout differs per platform, but
     /// `d_name` is nul-terminated inside the record either way.
     #[cfg(target_os = "macos")]
@@ -616,6 +600,40 @@ mod anchored {
         Ok(Some(text))
     }
 
+    /// `fstat` + `read_to_string` on one anchored open: the returned bytes
+    /// provably belong to the inode the metadata describes — a name swapped
+    /// between a check and a use cannot make a different file pass the
+    /// custody test one descriptor answered.
+    pub(super) fn read_stat_beneath(
+        root: &Path,
+        relative: &Path,
+    ) -> io::Result<Option<(fs::Metadata, String)>> {
+        let (parent, name) = split(relative)?;
+        let dir = match open_beneath(root, &parent, false) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                oflags::RDONLY | oflags::NOFOLLOW | oflags::CLOEXEC,
+                0,
+            )
+        };
+        let mut file = match from_fd(fd) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let meta = file.metadata()?;
+        let mut text = String::new();
+        use io::Read;
+        file.read_to_string(&mut text)?;
+        Ok(Some((meta, text)))
+    }
+
     /// Atomic anchored write: the exclusively-created temp file and the
     /// `renameat` target live in the same pinned directory — a planted
     /// symlink at either name is never followed, and a replaced ancestor
@@ -708,6 +726,23 @@ mod anchored {
         }
         Ok(())
     }
+
+    /// `unlinkat(…, AT_REMOVEDIR)` beneath `root` — pruning an empty
+    /// engine-owned directory anchored to the pinned parent, so a swapped
+    /// ancestor cannot aim the removal outside the root.
+    pub(super) fn remove_dir_beneath(root: &Path, relative: &Path) -> io::Result<()> {
+        // AT_REMOVEDIR: 0x200 on Linux, 0x80 on Darwin.
+        #[cfg(target_os = "macos")]
+        const AT_REMOVEDIR: i32 = 0x80;
+        #[cfg(target_os = "linux")]
+        const AT_REMOVEDIR: i32 = 0x200;
+        let (parent, name) = split(relative)?;
+        let dir = open_beneath(root, &parent, false)?;
+        if unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), AT_REMOVEDIR) } != 0 {
+            return Err(last());
+        }
+        Ok(())
+    }
 }
 
 /// Entry names of the directory at `relative` beneath `root`. On unix the
@@ -727,25 +762,6 @@ pub(crate) fn list_confined(root: &Path, relative: &Path) -> io::Result<Vec<Stri
         .collect())
 }
 
-/// `fstat` under confinement — the metadata of the inode the confined
-/// chain resolved. A symlinked leaf is refused (the anchored open is
-/// no-follow; the fallback checks type explicitly).
-pub(crate) fn metadata_confined(root: &Path, relative: &Path) -> io::Result<fs::Metadata> {
-    #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
-    {
-        return anchored::metadata_beneath(root, relative);
-    }
-    #[allow(unreachable_code)]
-    let meta = fs::symlink_metadata(confined_path(root, relative)?)?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("confined path {} is a symlink", relative.display()),
-        ));
-    }
-    Ok(meta)
-}
-
 /// `read_existing` under confinement — same `NotFound` → `None` contract.
 pub(crate) fn read_confined(root: &Path, relative: &Path) -> io::Result<Option<String>> {
     #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
@@ -754,6 +770,38 @@ pub(crate) fn read_confined(root: &Path, relative: &Path) -> io::Result<Option<S
     }
     #[allow(unreachable_code)]
     read_existing(&confined_path(root, relative)?)
+}
+
+/// `fstat` + `read` under confinement on one open handle where the
+/// platform offers it: the returned bytes provably belong to the inode
+/// the metadata describes. Elsewhere check and use remain separate —
+/// the best primitive the platform offers.
+pub(crate) fn read_stat_confined(
+    root: &Path,
+    relative: &Path,
+) -> io::Result<Option<(fs::Metadata, String)>> {
+    #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+    {
+        return anchored::read_stat_beneath(root, relative);
+    }
+    #[allow(unreachable_code)]
+    let Some(text) = read_existing(&confined_path(root, relative)?)?
+    else {
+        return Ok(None);
+    };
+    let meta = fs::metadata(confined_path(root, relative)?)?;
+    Ok(Some((meta, text)))
+}
+
+/// `remove_dir` under confinement — the anchored `unlinkat(AT_REMOVEDIR)`
+/// on unix, the confined-path fallback elsewhere.
+pub(crate) fn remove_dir_confined(root: &Path, relative: &Path) -> io::Result<()> {
+    #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+    {
+        return anchored::remove_dir_beneath(root, relative);
+    }
+    #[allow(unreachable_code)]
+    fs::remove_dir(confined_path(root, relative)?)
 }
 
 pub(crate) fn read_existing(path: &Path) -> io::Result<Option<String>> {
@@ -802,11 +850,16 @@ pub(crate) fn write_confined(root: &Path, relative: &Path, content: &str) -> io:
                 name.to_string_lossy(),
                 std::process::id()
             ));
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Owner-only at creation — the staged file never has a
+                // permissive window before its final mode is fixed.
+                options.mode(0o600);
+            }
+            match options.open(&tmp) {
                 Ok(mut file) => {
                     #[cfg(unix)]
                     {

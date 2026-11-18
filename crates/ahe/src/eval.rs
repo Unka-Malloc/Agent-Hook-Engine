@@ -29,6 +29,40 @@ pub struct State {
     /// Bounded session lists (recent command signatures, audit history).
     pub lists: BTreeMap<String, Vec<Value>>,
     pub fired: BTreeSet<String>,
+    /// The mutations the fold performed, in order — transient, never
+    /// persisted. [`State::commit_ops`] replays them onto a fresh snapshot
+    /// under the session lock, so the file always equals an in-order run's
+    /// result rather than a synthesized merge of two.
+    #[serde(skip)]
+    pub ops: Vec<StateOp>,
+}
+
+/// One state mutation exactly as a step performed it — absolute
+/// assignment, addition, bounded append and the once-fence. Replayed in
+/// order onto a fresh snapshot at commit time; the commit never re-runs
+/// external reactions, only applies the recorded state operations.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StateOp {
+    CheckpointSet {
+        key: String,
+        value: Value,
+    },
+    CounterAdd {
+        name: String,
+        delta: i64,
+    },
+    CounterSet {
+        name: String,
+        value: i64,
+    },
+    ListPush {
+        key: String,
+        value: Value,
+        max: Option<u64>,
+    },
+    Fired {
+        key: String,
+    },
 }
 
 /// The session key a payload carries — hosts spell it differently, so the
@@ -78,13 +112,54 @@ pub(crate) fn fnv1a_128(bytes: &[u8]) -> u128 {
 }
 
 /// Encode an untrusted identifier (session id, guard key) into a filename
-/// component. Every byte outside `[A-Za-z0-9._-]` becomes `%XX`; the mapping
-/// is injective, so two distinct ids can never collide on one state file and
-/// no id can spell `../`, a path separator, or an empty name. An encoded id
-/// that would overflow one filename component takes a bounded spelling —
-/// head plus a digest of the whole encoded id — so a session id of any
-/// length still lands inside the state directory on one file.
+/// component — a canonical, bounded, path-safe namespace.
+///
+/// Only `[a-z0-9_-]` passes through; every other byte — uppercase included,
+/// because case-folding filesystems must not merge distinct ids — becomes
+/// `%XX` with uppercase hex digits, so the mapping is injective over raw
+/// ids and over case-folded storage alike. Raw encodings carry an `s-`
+/// prefix, so no id can spell `.`, `..`, a `.ahe-*` bookkeeping name, or a
+/// Windows device name. An encoded id too long for one component takes the
+/// hashed spelling `%k<len>-<digest>-<head>`: it opens with a two-byte
+/// sequence raw output can never produce (`%` followed by a non-hex char),
+/// so a short raw id and a long hashed id can never share a file, and the
+/// recorded length plus 128-bit digest of the complete encoded form stand
+/// behind the head for identity.
 pub(crate) fn encode_component(id: &str) -> String {
+    const MAX_COMPONENT: usize = 200;
+    let mut out = String::with_capacity(id.len());
+    for &b in id.as_bytes() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if out.is_empty() {
+        return format!("%k0-{:032x}", fnv1a_128(b""));
+    }
+    if out.len() <= MAX_COMPONENT - 2 {
+        return format!("s-{out}");
+    }
+    // Bound the component while keeping it distinguishable: the length
+    // and a 128-bit digest of the complete encoded form stand behind a
+    // readable head. Splitting mid-`%XX` is harmless — the head is
+    // commentary; uniqueness comes from the recorded digest.
+    let head_len = MAX_COMPONENT - (out.len().to_string().len() + 36);
+    format!(
+        "%k{}-{:032x}-{}",
+        out.len(),
+        fnv1a_128(out.as_bytes()),
+        &out[..head_len]
+    )
+}
+
+/// The pre-canonical filename spelling: `[A-Za-z0-9._-]` passed through,
+/// `%XX` for the rest, `-k<len>-<digest>` truncation past 200 bytes.
+/// State files written by an engine before the canonical namespace still
+/// load under their old names — a read-only fallback so upgrading does not
+/// strand a session's counters and fences.
+fn legacy_encode_component(id: &str) -> String {
     let mut out = String::with_capacity(id.len());
     for &b in id.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
@@ -100,28 +175,43 @@ pub(crate) fn encode_component(id: &str) -> String {
     if out.len() <= MAX_COMPONENT {
         return out;
     }
-    // Bound the component while keeping it distinguishable: the length
-    // and a 128-bit digest of the complete encoded form stand behind a
-    // readable head. Splitting mid-`%XX` is harmless — the head is
-    // commentary; uniqueness comes from the recorded digest.
     let head = &out[..MAX_COMPONENT - 48];
     format!("{head}-k{}-{:032x}", out.len(), fnv1a_128(out.as_bytes()))
 }
 
 impl State {
-    /// `<dir>/<encoded-session>.json` — the session key comes from a
+    /// `<dir>/.ahe-state/<encoded-session>.json` — session state lives in
+    /// the engine's own namespace so housekeeping can prove a record is
+    /// the engine's before removing it. The session key comes from a
     /// semi-trusted payload field or a CLI flag, so it is percent-encoded
-    /// into one filename component: distinct sessions never share a file and
-    /// no session escapes the state directory.
+    /// into one filename component: distinct sessions never share a file
+    /// and no session escapes the state directory.
     pub fn path_in(dir: &std::path::Path, session: &str) -> std::path::PathBuf {
-        dir.join(format!("{}.json", encode_component(session)))
+        dir.join(".ahe-state")
+            .join(format!("{}.json", encode_component(session)))
+    }
+
+    /// Where engines before the `.ahe-state` namespace persisted this
+    /// session — a legacy flat name under the old encoding.
+    fn legacy_path_in(dir: &std::path::Path, session: &str) -> std::path::PathBuf {
+        dir.join(format!("{}.json", legacy_encode_component(session)))
     }
 
     /// Load the persisted session state; a missing or corrupt file starts
-    /// fresh — a torn read never aborts an event invocation.
+    /// fresh — a torn read never aborts an event invocation. A state file
+    /// written before the `.ahe-state` namespace still loads from its
+    /// legacy flat path (read-only continuity; saves always land in the
+    /// namespace).
     pub fn load(dir: &std::path::Path, session: &str) -> State {
         let path = State::path_in(dir, session);
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let text = std::fs::read_to_string(&path).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                std::fs::read_to_string(State::legacy_path_in(dir, session))
+            } else {
+                Err(e)
+            }
+        });
+        let Ok(text) = text else {
             return State::default();
         };
         serde_json::from_str::<State>(&text).unwrap_or_else(|e| {
@@ -133,16 +223,19 @@ impl State {
         })
     }
 
-    /// Persist atomically: an exclusively-created temp in the separate
-    /// `.ahe-tmp` namespace (so a session id can never name the tempfile or
-    /// collide with another writer) renamed over the session file — a
-    /// crashed invocation never half-writes a checkpoint. Directories the
-    /// save creates and the staged file are owner-only: checkpoint data
+    /// Persist atomically: an exclusively-created owner-only temp in the
+    /// separate `.ahe-tmp` namespace (so a session id can never name the
+    /// tempfile or collide with another writer) renamed over the session
+    /// file — a crashed invocation never half-writes a checkpoint. The
+    /// state directory, its `.ahe-state` namespace and the staging
+    /// directory are owner-only and verified before use: checkpoint data
     /// stays private in a traversable state directory under a permissive
     /// umask, and a replacement keeps the destination's restrictive mode.
     pub fn save(&self, dir: &std::path::Path, session: &str) -> std::io::Result<()> {
         use std::io::Write;
         private_dir(dir)?;
+        let statedir = dir.join(".ahe-state");
+        private_dir(&statedir)?;
         let tmpdir = dir.join(".ahe-tmp");
         private_dir(&tmpdir)?;
         let v = serde_json::to_value(self).map_err(std::io::Error::other)?;
@@ -157,11 +250,16 @@ impl State {
         };
         for attempt in 0..64u32 {
             let tmp = tmpdir.join(format!("{}-{attempt}.json", std::process::id()));
-            let written = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp);
-            match written {
+            // Owner-only at creation — the staging file never has a
+            // permissive window even before its final mode is fixed.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&tmp) {
                 Ok(mut f) => {
                     #[cfg(unix)]
                     {
@@ -193,60 +291,57 @@ impl State {
         ))
     }
 
-    /// Rebase another writer's committed work into `self`: apply the delta
-    /// `base` → `changed` so two writers that loaded the same snapshot no
-    /// longer last-writer-wins. Counters sum their deltas, appended list
-    /// items extend the current list, checkpoints overwrite only the keys
-    /// that moved, and `fired` unions.
-    pub fn merge_delta(&mut self, base: &State, changed: &State) {
-        for (key, &value) in &changed.counters {
-            let delta = value - base.counters.get(key).copied().unwrap_or(0);
-            if delta != 0 {
-                *self.counters.entry(key.clone()).or_insert(0) += delta;
-            }
-        }
-        for (key, list) in &changed.lists {
-            let entry = self.lists.entry(key.clone()).or_default();
-            match base.lists.get(key) {
-                // `changed` extends `base` — append only the new suffix.
-                Some(base_list)
-                    if list.len() >= base_list.len()
-                        && list.iter().zip(base_list).all(|(a, b)| a == b) =>
-                {
-                    entry.extend(list[base_list.len()..].iter().cloned());
-                }
-                // A list `base` never had — everything in it is new.
-                None => entry.extend(list.iter().cloned()),
-                // A bounded push drained the head — the list was rewritten,
-                // not appended; the writer's whole view applies.
-                Some(_) => *entry = list.clone(),
-            }
-        }
-        for (key, value) in &changed.checkpoints {
-            if base.checkpoints.get(key) != Some(value) {
+    /// Apply one recorded mutation — the same effect the step had when it
+    /// ran, reproduced on whatever snapshot the commit loaded.
+    fn replay(&mut self, op: &StateOp) {
+        match op {
+            StateOp::CheckpointSet { key, value } => {
                 self.checkpoints.insert(key.clone(), value.clone());
             }
+            StateOp::CounterAdd { name, delta } => {
+                *self.counters.entry(name.clone()).or_insert(0) += delta;
+            }
+            StateOp::CounterSet { name, value } => {
+                self.counters.insert(name.clone(), *value);
+            }
+            StateOp::ListPush { key, value, max } => {
+                let l = self.lists.entry(key.clone()).or_default();
+                l.push(value.clone());
+                if let Some(max) = max {
+                    let excess = l.len().saturating_sub(*max as usize);
+                    l.drain(..excess);
+                }
+            }
+            StateOp::Fired { key } => {
+                self.fired.insert(key.clone());
+            }
         }
-        self.fired.extend(changed.fired.iter().cloned());
     }
 
-    /// Commit `changed` — a [`State`] loaded from `base` then mutated — as a
-    /// delta over whatever is persisted now, inside the session's short
-    /// state lock. Two writers that both loaded `base` no longer overwrite
-    /// each other: each applies only its own increment. Returns `true`
-    /// when the commit rewrote the file. A lock that cannot be claimed
-    /// degrades to the same merge, unlocked — the hook must not stall and
-    /// the merge still preserves anything committed between the loads.
-    pub fn commit_delta(
+    /// Commit the recorded `ops` onto whatever is persisted now, inside the
+    /// session's state lock: each writer replays its own operations on a
+    /// fresh snapshot, in order, so two writers that loaded the same
+    /// snapshot both keep their increments and the file always equals an
+    /// in-order run's result. Returns `true` when the commit rewrote the
+    /// file. A lock that cannot be claimed is an error — the commit is
+    /// reported, never written unserialized and never re-running the
+    /// reactions that produced it.
+    pub fn commit_ops(
         dir: &std::path::Path,
         session: &str,
-        base: &State,
-        changed: &State,
+        ops: &[StateOp],
     ) -> std::io::Result<bool> {
-        let _lock = lock_state(dir, session);
+        let Some(_lock) = lock_state(dir, session) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "state lock unavailable — refusing an unserialized commit",
+            ));
+        };
         let mut fresh = State::load(dir, session);
         let before = fresh.clone();
-        fresh.merge_delta(base, changed);
+        for op in ops {
+            fresh.replay(op);
+        }
         if fresh == before && State::path_in(dir, session).exists() {
             return Ok(false);
         }
@@ -255,16 +350,41 @@ impl State {
 }
 
 /// `create_dir_all` that gives the directories it creates owner-only
-/// access — state, temp and lock directories hold checkpoint data a
-/// permissive umask must not expose.
-fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+/// access and verifies existing ones: state, temp and lock directories
+/// hold checkpoint data a permissive umask or a foreign owner must not
+/// expose. An existing entry must be a real directory owned by the
+/// caller — a symlink or foreign-owned path refuses rather than staging
+/// private data in it — and a permissive mode is tightened back to
+/// owner-only before the directory is used.
+pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)
+            .create(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!("{} exists and is not a directory", dir.display()),
+            ));
+        }
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: geteuid has no failure mode.
+        if meta.uid() != unsafe { geteuid() } {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not owned by the caller", dir.display()),
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -272,51 +392,118 @@ fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-/// A claimed session-state lock — removes its lockfile on drop.
+/// A held lock. On unix the kernel releases it when the owning file
+/// descriptor closes — a crashed process can never leave a wedged
+/// lockfile behind, and the file is never unlinked (a removed name would
+/// let a later opener lock a different inode and lose mutual exclusion).
+/// Where the platform offers no process-lifetime lock, the lockfile is
+/// claimed with `create_new`, a stale file past 30s is broken, and the
+/// holder unlinks on drop.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct StateLock(#[allow(dead_code)] std::fs::File);
+
+#[cfg(not(unix))]
 #[derive(Debug)]
 pub(crate) struct StateLock(std::path::PathBuf);
 
+#[cfg(not(unix))]
 impl Drop for StateLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
-/// Claim the session's state lock under `<dir>/.ahe-lock/`: `create_new`
-/// makes the take atomic across processes. A lockfile older than 30s is
-/// broken — its holder crashed before releasing; a bounded retry keeps a
-/// wedged lock from stalling the host's hook pipeline (the caller then
-/// proceeds unlocked and notes the degraded write).
-pub(crate) fn lock_state(dir: &std::path::Path, session: &str) -> Option<StateLock> {
-    let lock_dir = dir.join(".ahe-lock");
-    private_dir(&lock_dir).ok()?;
-    let path = lock_dir.join(encode_component(session));
-    const STALE: Duration = Duration::from_secs(30);
+/// Claim an exclusive lock on `path`. On unix this is `flock`
+/// non-blocking over a bounded retry — the OS releases it with the
+/// process, so the lock's lifetime is the holder's lifetime, not a file's
+/// presence. Elsewhere the atomic `create_new` lockfile remains the
+/// fallback. `None` means the lock could not be held inside the budget;
+/// the caller must report rather than write unserialized.
+pub(crate) fn lock_file(path: &std::path::Path) -> Option<StateLock> {
     let budget = Instant::now() + Duration::from_secs(5);
-    loop {
-        match std::fs::OpenOptions::new()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        const EINTR: i32 = 4;
+        // EWOULDBLOCK: 35 on Darwin, 11 on Linux (== EAGAIN on both).
+        #[cfg(target_os = "macos")]
+        const EWOULDBLOCK: i32 = 35;
+        #[cfg(not(target_os = "macos"))]
+        const EWOULDBLOCK: i32 = 11;
+        let file = std::fs::OpenOptions::new()
             .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => return Some(StateLock(path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .map(|t| t.elapsed().map(|e| e > STALE).unwrap_or(false))
-                    .unwrap_or(false);
-                if stale {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
-                if Instant::now() >= budget {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .ok()?;
+        loop {
+            if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+                return Some(StateLock(file));
             }
-            Err(_) => return None,
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(EWOULDBLOCK) => {
+                    if Instant::now() >= budget {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Some(EINTR) => continue,
+                _ => return None,
+            }
         }
     }
+    #[cfg(not(unix))]
+    {
+        const STALE: Duration = Duration::from_secs(30);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(_) => return Some(StateLock(path.to_path_buf())),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .map(|t| t.elapsed().map(|e| e > STALE).unwrap_or(false))
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = std::fs::remove_file(path);
+                        continue;
+                    }
+                    if Instant::now() >= budget {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// Claim the session's state lock under `<dir>/.ahe-lock/`, keyed by the
+/// session's encoded component — the same exclusion `save`, `commit_ops`,
+/// the fire transactions and the sweeper share.
+pub(crate) fn lock_state(dir: &std::path::Path, session: &str) -> Option<StateLock> {
+    lock_named(dir, &encode_component(session))
+}
+
+/// Lock `<dir>/.ahe-lock/<name>` where `name` is already an encoded
+/// component — the sweeper holds only encoded identities, so it locks
+/// the name directly rather than re-encoding it.
+pub(crate) fn lock_named(dir: &std::path::Path, name: &str) -> Option<StateLock> {
+    let lock_dir = dir.join(".ahe-lock");
+    private_dir(&lock_dir).ok()?;
+    lock_file(&lock_dir.join(name))
 }
 
 /// Join order is significant: `Block` outranks `Forward`, which outranks
@@ -908,15 +1095,45 @@ pub(crate) fn kill_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
-type Helper = Option<std::thread::JoinHandle<()>>;
+/// A pipe helper thread whose completion is observable: the owner can
+/// bound the wait and *detach* a thread still parked on a pipe a dead
+/// child's descendant holds open, instead of joining forever. The join is
+/// only ever awaited unbounded when the pipe's own state already proved
+/// the helper finished.
+pub(crate) struct Helper {
+    handle: std::thread::JoinHandle<()>,
+    done: mpsc::Receiver<std::io::Result<()>>,
+}
 
-/// Reap the read/write helpers after the child is gone: the pipes are
-/// closed by then (or killed with the tree), so the joins return promptly
-/// instead of leaving threads and fds behind in an embedded host.
-fn join_helpers(reader: std::thread::JoinHandle<()>, writer: Helper) {
-    let _ = reader.join();
-    if let Some(writer) = writer {
-        let _ = writer.join();
+impl Helper {
+    /// Run `f` on its own thread, reporting its result over the done
+    /// channel just before exit.
+    pub(crate) fn spawn(f: impl FnOnce() -> std::io::Result<()> + Send + 'static) -> Helper {
+        let (tx, done) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        Helper { handle, done }
+    }
+
+    /// The helper provably finished (its channel signalled) — joining is
+    /// immediate.
+    pub(crate) fn join(self) {
+        let _ = self.handle.join();
+    }
+
+    /// Bound the wait; an unfinished helper is detached rather than
+    /// joined — a blocked read or write may outlive the invocation but
+    /// must never stall it. `Some` carries the helper's result when it
+    /// finished in time.
+    pub(crate) fn join_bounded(self, within: Duration) -> Option<std::io::Result<()>> {
+        match self.done.recv_timeout(within) {
+            Ok(result) => {
+                let _ = self.handle.join();
+                Some(result)
+            }
+            Err(_) => None,
+        }
     }
 }
 
@@ -991,12 +1208,11 @@ fn run_child(
     // The stdin write can block if the child never reads it and the payload
     // exceeds the pipe buffer — so it runs on its own thread and the bound
     // still bounds the whole exchange (a kill closes the pipe, the writer
-    // exits on the resulting EPIPE).
+    // exits on the resulting EPIPE; a pipe that somehow stays open is
+    // detached, never joined).
     let writer = child.stdin.take().map(|mut stdin| {
         let bytes = payload.to_string().into_bytes();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&bytes);
-        })
+        Helper::spawn(move || stdin.write_all(&bytes))
     });
     let mut out = child.stdout.take().expect("piped stdout");
     // The reader owns the pipe and reports the *complete* read result over a
@@ -1006,10 +1222,11 @@ fn run_child(
     // open, and joining the reader directly would let that descendant hold
     // the invocation past its deadline.
     let (tx, rx) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
+    let reader = Helper::spawn(move || {
         let mut b = Vec::new();
         let r = out.read_to_end(&mut b).map(|_| b);
         let _ = tx.send(r);
+        Ok(())
     });
     let t0 = Instant::now();
     enum Exit {
@@ -1034,6 +1251,21 @@ fn run_child(
             }
         },
     };
+    // Reap the pipe helpers after the child is gone: joins are only
+    // awaited unbounded where the pipe's own state already proved the
+    // helper finished; anything still parked is detached rather than
+    // letting a descendant-held pipe stall the invocation past its
+    // promised result.
+    let finish = |reader: Helper, writer: Option<Helper>, reader_done: bool| {
+        if reader_done {
+            reader.join();
+        } else {
+            let _ = reader.join_bounded(Duration::from_secs(1));
+        }
+        if let Some(writer) = writer {
+            let _ = writer.join_bounded(Duration::from_secs(1));
+        }
+    };
     let bound_ms = bound_ms.unwrap_or_default();
     match exit {
         Exit::TimedOut => {
@@ -1043,8 +1275,8 @@ fn run_child(
             // tree's pipe then reaches EOF and the helpers finish instead of
             // accumulating unread output.
             let _ = child.wait();
-            let _ = rx.recv_timeout(Duration::from_secs(1));
-            join_helpers(reader, writer);
+            let drained = rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            finish(reader, writer, drained);
             if capped {
                 v.push(format!(
                     "run {head}: invocation deadline reached after {bound_ms}ms"
@@ -1063,7 +1295,8 @@ fn run_child(
         Exit::Failed(e) => {
             kill_tree(&mut child);
             let _ = child.wait();
-            join_helpers(reader, writer);
+            let drained = rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            finish(reader, writer, drained);
             v.push(format!("run {head}: wait failed: {e}"));
             Response::default()
         }
@@ -1094,7 +1327,7 @@ fn run_child(
             };
             let bytes = match drain {
                 Drain::Done(Err(e)) => {
-                    join_helpers(reader, writer);
+                    finish(reader, writer, true);
                     v.push(format!("run {head}: stdout read failed: {e}"));
                     return Response::default();
                 }
@@ -1106,8 +1339,8 @@ fn run_child(
                     // unconsumed output.
                     kill_tree(&mut child);
                     let _ = child.wait();
-                    let _ = rx.recv_timeout(Duration::from_secs(1));
-                    join_helpers(reader, writer);
+                    let drained = rx.recv_timeout(Duration::from_secs(1)).is_ok();
+                    finish(reader, writer, drained);
                     if capped {
                         v.push(format!(
                             "run {head}: invocation deadline reached while draining stdout after {bound_ms}ms"
@@ -1123,12 +1356,12 @@ fn run_child(
                     };
                 }
                 Drain::Lost => {
-                    join_helpers(reader, writer);
+                    finish(reader, writer, true);
                     v.push(format!("run {head}: stdout reader was lost"));
                     return Response::default();
                 }
             };
-            join_helpers(reader, writer);
+            finish(reader, writer, true);
             // A helper that failed after producing output is not a verdict:
             // only a successful exit with a complete read may merge.
             if !status.success() {
@@ -1294,7 +1527,11 @@ fn exec_steps(
                     // null downstream steps could mistake for data.
                     Some(key) => {
                         if let Some(captured) = child.captured {
-                            s.checkpoints.insert(key.clone(), captured);
+                            s.checkpoints.insert(key.clone(), captured.clone());
+                            s.ops.push(StateOp::CheckpointSet {
+                                key: key.clone(),
+                                value: captured,
+                            });
                         }
                     }
                     // Contract-returning child: merge its response.
@@ -1326,7 +1563,11 @@ fn exec_steps(
             }
             Step::CheckpointSet { key, value } => {
                 let val = eval(value, p, s, cx, &mut rsp.violations);
-                s.checkpoints.insert(key.clone(), val);
+                s.checkpoints.insert(key.clone(), val.clone());
+                s.ops.push(StateOp::CheckpointSet {
+                    key: key.clone(),
+                    value: val,
+                });
             }
             Step::CounterAdd { name, delta } => {
                 let key = match eval(name, p, s, cx, &mut rsp.violations) {
@@ -1336,7 +1577,11 @@ fn exec_steps(
                 let d = eval(delta, p, s, cx, &mut rsp.violations)
                     .as_i64()
                     .unwrap_or(0);
-                *s.counters.entry(key).or_insert(0) += d;
+                *s.counters.entry(key.clone()).or_insert(0) += d;
+                s.ops.push(StateOp::CounterAdd {
+                    name: key,
+                    delta: d,
+                });
             }
             Step::CounterSet { name, value } => {
                 let key = match eval(name, p, s, cx, &mut rsp.violations) {
@@ -1346,16 +1591,25 @@ fn exec_steps(
                 let val = eval(value, p, s, cx, &mut rsp.violations)
                     .as_i64()
                     .unwrap_or(0);
-                s.counters.insert(key, val);
+                s.counters.insert(key.clone(), val);
+                s.ops.push(StateOp::CounterSet {
+                    name: key,
+                    value: val,
+                });
             }
             Step::ListPush { key, value, max } => {
                 let val = eval(value, p, s, cx, &mut rsp.violations);
                 let l = s.lists.entry(key.clone()).or_default();
-                l.push(val);
+                l.push(val.clone());
                 if let Some(max) = max {
                     let excess = l.len().saturating_sub(*max as usize);
                     l.drain(..excess);
                 }
+                s.ops.push(StateOp::ListPush {
+                    key: key.clone(),
+                    value: val,
+                    max: *max,
+                });
             }
             Step::When { cond, then } => {
                 if truthy(&eval(cond, p, s, cx, &mut rsp.violations)) {
@@ -1364,6 +1618,7 @@ fn exec_steps(
             }
             Step::Once { key, then } => {
                 if s.fired.insert(key.clone()) {
+                    s.ops.push(StateOp::Fired { key: key.clone() });
                     exec_steps(then, p, s, cx, rsp, deadline);
                 }
             }
@@ -1643,8 +1898,13 @@ mod tests {
         assert!(enc.len() <= 200);
         assert!(!enc.contains(['/', '\\']));
         assert_ne!(enc, encode_component(&format!("{long}x")));
-        // Short ids keep their plain injective spelling.
-        assert_eq!(encode_component("plain-id_1"), "plain-id_1");
+        // Short ids keep their injective spelling under the raw
+        // namespace prefix — distinct from the digest namespace.
+        assert_eq!(encode_component("plain-id_1"), "s-plain-id_1");
+        assert_ne!(
+            encode_component("plain-id_1"),
+            encode_component("%k1-0-plain-id_1")
+        );
     }
 
     #[test]
@@ -2098,19 +2358,34 @@ mod tests {
     /// neither counter is lost to last-writer-wins, and a commit that
     /// changed nothing does not rewrite the file.
     #[test]
-    fn commit_delta_merges_concurrent_writers() {
-        let dir = std::env::temp_dir().join(format!("ahe-delta-{}", std::process::id()));
+    fn commit_ops_replays_concurrent_writers() {
+        let dir = std::env::temp_dir().join(format!("ahe-ops-{}", std::process::id()));
         let session = "s1";
-        let base = State::load(&dir, session);
-        let mut a = base.clone();
-        *a.counters.entry("seen".into()).or_insert(0) += 1;
-        a.lists.entry("items".into()).or_default().push(json!("a"));
-        let mut b = base.clone();
-        *b.counters.entry("fired".into()).or_insert(0) += 1;
-        b.lists.entry("items".into()).or_default().push(json!("b"));
+        let a_ops = vec![
+            StateOp::CounterAdd {
+                name: "seen".into(),
+                delta: 1,
+            },
+            StateOp::ListPush {
+                key: "items".into(),
+                value: json!("a"),
+                max: None,
+            },
+        ];
+        let b_ops = vec![
+            StateOp::CounterAdd {
+                name: "fired".into(),
+                delta: 1,
+            },
+            StateOp::ListPush {
+                key: "items".into(),
+                value: json!("b"),
+                max: None,
+            },
+        ];
 
-        assert!(State::commit_delta(&dir, session, &base, &a).unwrap());
-        assert!(State::commit_delta(&dir, session, &base, &b).unwrap());
+        assert!(State::commit_ops(&dir, session, &a_ops).unwrap());
+        assert!(State::commit_ops(&dir, session, &b_ops).unwrap());
         let merged = State::load(&dir, session);
         assert_eq!(merged.counters.get("seen"), Some(&1));
         assert_eq!(merged.counters.get("fired"), Some(&1));
@@ -2121,8 +2396,31 @@ mod tests {
         );
 
         // A no-change commit reports false and rewrites nothing.
-        let again = State::load(&dir, session);
-        assert!(!State::commit_delta(&dir, session, &again, &again).unwrap());
+        assert!(!State::commit_ops(&dir, session, &[]).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_component_is_canonical_and_distinct() {
+        // Raw spellings carry the s- prefix; reserved and traversal names
+        // can never spell themselves.
+        for id in [".", "..", "", "CON", "aux.json", "-x", "%k1-zz"] {
+            let enc = encode_component(id);
+            assert_ne!(enc, ".");
+            assert_ne!(enc, "..");
+            assert!(
+                enc.starts_with("s-") || enc.starts_with("%k"),
+                "{id:?} -> {enc}"
+            );
+        }
+        // Case-fold safety: ids differing only in case encode differently.
+        assert_ne!(encode_component("ABC"), encode_component("abc"));
+        // The mapping is injective — no two distinct ids share a file.
+        assert_ne!(encode_component("a/b"), encode_component("a%2Fb"));
+        assert_ne!(encode_component("a"), encode_component("a\x00"));
+        // Long ids are bounded and open with %k — disjoint from raw names.
+        let long = encode_component(&"x".repeat(2000));
+        assert!(long.len() <= 200);
+        assert!(long.starts_with("%k"));
     }
 }

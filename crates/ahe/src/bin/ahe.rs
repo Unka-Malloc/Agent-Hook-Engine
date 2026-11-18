@@ -153,11 +153,16 @@ fn private_temp(path: &Path, text: &str) -> std::io::Result<PathBuf> {
         let mut name = path.as_os_str().to_os_string();
         name.push(format!(".ahe-tmp.{}.{}", std::process::id(), n));
         let tmp = PathBuf::from(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Owner-only from creation — the staged verdict never has a
+            // permissive window under a permissive umask.
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
             Ok(mut f) => {
                 #[cfg(unix)]
                 {
@@ -391,7 +396,6 @@ fn main() {
     }
 
     let mut state = State::load(Path::new(&dir), &session);
-    let loaded = state.clone();
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let rsp = run_program_with_deadline(&prog, event, &payload, &mut state, deadline);
 
@@ -537,12 +541,13 @@ fn main() {
         }
     };
     // Commit only on a real change or a first-ever checkpoint: read-only
-    // events skip the lock+reload entirely. The commit runs the shared
-    // short-transaction protocol — the delta `loaded` → `state` merges
-    // under the session lock so a concurrent `ahe fire` keeps its own
-    // counters and checkpoints instead of being overwritten.
-    if state != loaded || !State::path_in(Path::new(&dir), &session).exists() {
-        if let Err(e) = State::commit_delta(Path::new(&dir), &session, &loaded, &state) {
+    // events skip the lock+reload entirely. The commit replays the
+    // recorded state operations onto a fresh snapshot under the session
+    // lock, so a concurrent `ahe fire` keeps its own counters and
+    // checkpoints instead of being overwritten; a lock that cannot be
+    // held reports the commit rather than writing unserialized.
+    if !state.ops.is_empty() || !State::path_in(Path::new(&dir), &session).exists() {
+        if let Err(e) = State::commit_ops(Path::new(&dir), &session, &state.ops) {
             eprintln!("state save failed: {e}");
         }
     }
@@ -561,11 +566,14 @@ fn main() {
         if let Some(parent) = std::path::Path::new(sink).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(sink)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        if let Ok(mut f) = options.open(sink) {
             use std::io::Write as _;
             let _ = writeln!(f, "{}", Value::Object(rec));
         }
