@@ -181,7 +181,7 @@ fn target_path(root: &Path, artifact: &Artifact) -> Result<PathBuf, ApplyError> 
     Ok(root.join(&artifact.path))
 }
 
-fn read_existing(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read_existing(path: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -200,7 +200,7 @@ fn desired_content(
     }
 }
 
-fn with_trailing_newline(content: &str) -> String {
+pub(crate) fn with_trailing_newline(content: &str) -> String {
     let mut owned = content.to_owned();
     if !owned.is_empty() && !owned.ends_with('\n') {
         owned.push('\n');
@@ -208,7 +208,7 @@ fn with_trailing_newline(content: &str) -> String {
     owned
 }
 
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -322,7 +322,7 @@ fn merge_document(
     Ok(output)
 }
 
-fn parse_document(text: &str) -> Result<Value, String> {
+pub(crate) fn parse_document(text: &str) -> Result<Value, String> {
     let normalized = normalize_jsonc(text)?;
     serde_json::from_str(&normalized).map_err(|error| error.to_string())
 }

@@ -2,9 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 pub mod apply;
+pub mod bundle;
 pub mod harnesses;
 
 pub use apply::{apply_plan, ApplyError, ApplyReport};
+pub use bundle::{
+    bundle_conflicts, install_bundle, uninstall_bundle, Bundle, BundleConflict, InstallError,
+    InstallReport, UninstallError, UninstallReport,
+};
 pub use harnesses::{Harness, NativeStatus};
 
 // ------------------------- semantic declarations -------------------------
@@ -181,7 +186,7 @@ pub enum ExtensionKind {
 
 // ----------------------------- plan types ---------------------------------
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum WriteMode {
     Create,

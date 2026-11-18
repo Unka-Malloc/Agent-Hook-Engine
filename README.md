@@ -53,8 +53,14 @@ One `ahe` crate contains the shared library modules and the CLI:
   `install::harnesses`. `install::apply_plan` optionally writes a plan
   transactionally: it is idempotent, adds only AHE's hook entries (keeping
   unrelated hooks and JSONC comments), and rolls back already-written files
-  if a later artifact fails. Installation coverage is not runtime action
-  support — `caps` stays authoritative for DSL actions
+  if a later artifact fails. `install::Bundle` packages one named hook set
+  for several harness targets at once: `install::bundle_conflicts` reports
+  collisions before any write, `install::install_bundle` records a ledger
+  under `.ahe/bundles/`, and `install::uninstall_bundle` removes exactly
+  the bundle's contributions — host documents are restored byte-for-byte,
+  foreign edits survive, and repeated uninstall is a no-op. Installation
+  coverage is not runtime action support — `caps` stays authoritative for
+  DSL actions
 - `verdict` — the versioned host-independent conclusion (`ahe.verdict.v1`):
   delivered decision, block reasons, violations, emission/timeout state
 - `bin/ahe` — the invocation entrypoint: stdin payload → run → contract

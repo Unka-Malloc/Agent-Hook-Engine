@@ -47,6 +47,21 @@ A4AA; A4AA retains session driving and callbacks. The host either writes the
 returned artifacts itself or delegates to `apply_plan`, then applies the
 harness's capabilities.
 
+For a capability *package* spanning several harnesses, `install::Bundle`
+declares one named hook set plus its target catalog names
+(`install::harnesses::named`). `Bundle::validate` reports every manifest
+issue in one pass; `install::bundle_conflicts` describes collisions before
+any byte is written (a differently-shaped bundle already installed under
+the name, a foreign file on an owner-scoped path, another installed bundle
+claiming the path or the same merge entries, an unmergeable host document);
+`install::install_bundle` applies the plan transactionally and records a
+`.ahe/bundles/<name>.json` ledger with each artifact's pre-install bytes;
+`install::uninstall_bundle` removes exactly the bundle's contributions —
+host documents are restored byte-for-byte when nothing else changed,
+foreign post-install edits and stacked bundles are preserved otherwise —
+and is a no-op when the bundle is absent. Uninstall stacked bundles in
+reverse install order for byte-exact restoration of every step.
+
 Evaluation preserves program ordering, but environment, time, file and Run
 expressions depend on their declared inputs; it is not a pure function of
 the event. Run expressions may execute child processes during evaluation.

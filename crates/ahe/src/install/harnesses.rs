@@ -258,3 +258,53 @@ pub const GENERIC: Harness = Harness {
     native_status: NativeStatus::NotOffered,
     native_note: "generic baseline declares no hook store",
 };
+
+/// Every catalogued harness name, sorted — the target vocabulary a
+/// [`super::bundle::Bundle`] manifest may name.
+pub const NAMES: &[&str] = &[
+    "antigravity",
+    "claude",
+    "codex",
+    "commandcode",
+    "copilot",
+    "cursor",
+    "devin",
+    "dsh",
+    "factory",
+    "generic",
+    "grok",
+    "hermes",
+    "kilocode",
+    "kimi",
+    "kiro",
+    "openclaw",
+    "opencode",
+    "pi",
+];
+
+/// Resolve a catalog name to its harness descriptor. Names not in
+/// [`NAMES`] are not harnesses — bundle validation reports them rather
+/// than guessing.
+pub fn named(name: &str) -> Option<Harness> {
+    Some(match name {
+        "antigravity" => ANTIGRAVITY,
+        "claude" => CLAUDE,
+        "codex" => CODEX,
+        "commandcode" => COMMAND_CODE,
+        "copilot" => COPILOT,
+        "cursor" => CURSOR,
+        "devin" => DEVIN,
+        "dsh" => DSH,
+        "factory" => FACTORY,
+        "generic" => GENERIC,
+        "grok" => GROK,
+        "hermes" => HERMES,
+        "kilocode" => KILO_CODE,
+        "kimi" => KIMI_CODE,
+        "kiro" => KIRO,
+        "openclaw" => OPEN_CLAW,
+        "opencode" => OPENCODE,
+        "pi" => PI,
+        _ => return None,
+    })
+}
