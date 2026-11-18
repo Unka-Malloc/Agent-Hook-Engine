@@ -1,30 +1,49 @@
 //! ahe CLI — one invocation = one lifecycle event.
 //!
 //!   ahe run --program P.json --harness devin --event stop \
-//!       --state-dir DIR [--timeout-ms N] [--verdict PATH] [--scopes S.json]
+//!       --state-dir DIR [--session ID] [--timeout-ms N] [--verdict PATH]
+//!       [--scopes S.json] [--fail-closed]
+//!   ahe fire --binding B.json [--session ID] [--state-dir DIR]
 //!
 //! stdin: the host's event payload JSON. stdout: the harness's hook contract
 //! JSON. State (checkpoints/counters/once-fences) persists per session under
-//! `--state-dir` keyed by `session_id`, written atomically so a crashed
+//! `--state-dir` keyed by the session id, written atomically so a crashed
 //! invocation never half-writes a checkpoint.
 //!
+//! `--session` supplies a trusted session id. Without it the id is coalesced
+//! from well-known payload fields, which are host-controlled. Either way the
+//! id is encoded into a collision-safe filename so two distinct sessions can
+//! never share, overwrite or lose one checkpoint file.
+//!
 //! `--timeout-ms` bounds evaluation: every `run` child is capped by the
-//! remaining budget and the fold stops once the budget expires. A timed-out
+//! remaining budget and the fold stops once the budget expires. Without it a
+//! `run` child is bounded only by its own declared `timeout_ms`. A timed-out
 //! invocation is fail-open (`{}`), commits no state and performs no returned
 //! effects.
 //!
-//! `--verdict PATH` writes one host-independent JSON conclusion atomically.
-//! Callers such as A4AA read `blocked`/`decision`/`reasons`/`violations` from
-//! that document instead of inferring a block from the process status.
+//! `--fail-closed` turns the invocation into the guard itself: any failure
+//! to produce a contract — an unreadable or invalid program, a timeout, an
+//! emission refusal — is delivered as the harness's own denial instead of
+//! a pass-through `{}`. If the host surface cannot express a denial the CLI
+//! exits nonzero after printing `{}`, and the documented guard treats a
+//! failed invocation as deny. Keep the default fail-open mode for
+//! observational hooks.
+//!
+//! `--verdict PATH` writes one host-independent JSON conclusion atomically
+//! and owner-only. Callers such as A4AA read `blocked`/`decision`/`reasons`/
+//! `violations` from that document instead of inferring a block from the
+//! process status.
 //!
 //! `--scopes FILE` mounts caller-declared scope constraints (tool/path/arg
 //! predicates plus a ruling and optional degradation rule per rule). Their
 //! rulings join the program's response before emission — a scope deny still
-//! blocks even when the program approved.
+//! blocks even when the program approved. A rewrite the program returns is
+//! re-checked against the mounted scopes so the effective input cannot
+//! escape the permitted region.
 
 use ahe::check::check_program;
 use ahe::emit::emit;
-use ahe::eval::{run_program_with_deadline, session_key, State};
+use ahe::eval::{run_program_with_deadline, session_key, Decision, Response, State};
 use ahe::lifecycle::Spec;
 use ahe::model::Program;
 use ahe::scope::Scope;
@@ -36,7 +55,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: ahe run --program P --harness H --event E --state-dir D \
-                     [--timeout-ms N] [--verdict PATH] [--scopes S]\n       \
+                     [--session ID] [--timeout-ms N] [--verdict PATH] [--scopes S] \
+                     [--fail-closed]\n       \
                      ahe fire --binding B.json [--session ID] [--state-dir D]";
 
 fn arg(args: &[String], flag: &str) -> Option<String> {
@@ -125,17 +145,53 @@ fn parse_verdict(args: &[String]) -> Result<Option<String>, String> {
     }
 }
 
+/// The verdict can carry payload fields a local user should not read, so
+/// the tempfile is exclusively created owner-only and a restrictive
+/// destination keeps its mode across the rename.
+fn private_temp(path: &Path, text: &str) -> std::io::Result<PathBuf> {
+    for n in 0..64u32 {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".ahe-tmp.{}.{}", std::process::id(), n));
+        let tmp = PathBuf::from(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // Owner-only by default; retain an even more
+                    // restrictive mode the destination already has.
+                    let mode = std::fs::metadata(path)
+                        .map(|m| m.permissions().mode() & 0o777)
+                        .unwrap_or(0o600)
+                        .min(0o600);
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+                }
+                use std::io::Write as _;
+                if let Err(e) = f.write_all(text.as_bytes()) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok(tmp);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free verdict temp name",
+    ))
+}
+
 /// Write the verdict atomically so a caller never observes a torn document.
 fn write_verdict(path: &str, verdict: &Verdict) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(verdict).map_err(std::io::Error::other)?;
     let path = Path::new(path);
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp = PathBuf::from(tmp_name);
-    if let Err(e) = std::fs::write(&tmp, text) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    let tmp = private_temp(path, &text)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -147,6 +203,69 @@ fn write_verdict_or_exit(path: Option<&str>, verdict: &Verdict) {
     if let Some(path) = path {
         if let Err(e) = write_verdict(path, verdict) {
             eprintln!("cannot write verdict {path}: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+struct Deny<'a> {
+    harness: &'a str,
+    event: HookEvent,
+    prog_path: &'a str,
+    session: &'a str,
+    timeout_ms: Option<u64>,
+    verdict_path: Option<&'a str>,
+}
+
+/// Emit the harness's own denial for a guard that could not finish, plus
+/// the matching verdict, and exit. The failure is carried as a structured
+/// violation. A host surface that cannot express a denial falls back to
+/// `{}` + exit 2; the documented fail-closed guard treats a nonzero exit
+/// as deny.
+fn deny(d: &Deny<'_>, reason: &str, mut violations: Vec<String>) -> ! {
+    violations.push(format!("fail-closed: {reason}"));
+    for v in &violations {
+        eprintln!("violation: {v}");
+    }
+    let rsp = Response {
+        decision: Decision::Block,
+        reasons: vec![reason.to_string()],
+        violations,
+        ..Default::default()
+    };
+    match emit(d.harness, d.event, &rsp) {
+        Ok(contract) => {
+            println!("{contract}");
+            let mut verdict = Verdict::from_response(
+                d.harness,
+                d.event,
+                Some(d.prog_path),
+                d.session,
+                &rsp,
+                true,
+                Some(contract),
+            );
+            verdict.timeout_ms = d.timeout_ms;
+            write_verdict_or_exit(d.verdict_path, &verdict);
+            std::process::exit(0);
+        }
+        Err(refused) => {
+            for r in &refused {
+                eprintln!("emit refused: {r}");
+            }
+            let mut verdict = Verdict::from_response(
+                d.harness,
+                d.event,
+                Some(d.prog_path),
+                d.session,
+                &rsp,
+                false,
+                None,
+            );
+            verdict.timeout_ms = d.timeout_ms;
+            verdict.violations.extend(refused);
+            println!("{{}}");
+            write_verdict_or_exit(d.verdict_path, &verdict);
             std::process::exit(2);
         }
     }
@@ -193,23 +312,49 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let fail_closed = args.iter().any(|a| a == "--fail-closed");
 
     let payload = stdin_payload();
-    let session = session_key(&payload);
+    // Session key: a trusted caller pins it with --session; otherwise the
+    // known payload spellings plus their nested-object fallbacks are
+    // coalesced. Either way the id is only trusted as far as its source.
+    let session = arg(&args, "--session").unwrap_or_else(|| session_key(&payload));
+    let deny_ctx = Deny {
+        harness: &harness,
+        event,
+        prog_path: &prog_path,
+        session: &session,
+        timeout_ms,
+        verdict_path: verdict_path.as_deref(),
+    };
 
     let prog = match Program::from_json(&std::fs::read_to_string(&prog_path).unwrap_or_else(|e| {
+        if fail_closed {
+            deny(
+                &deny_ctx,
+                "guard program is unreadable",
+                vec![format!("{e}")],
+            );
+        }
         eprintln!("cannot read {prog_path}: {e}");
         std::process::exit(2)
     })) {
         Ok(p) => p,
         Err(e) => {
+            if fail_closed {
+                deny(
+                    &deny_ctx,
+                    "guard program does not parse",
+                    vec![format!("{e}")],
+                );
+            }
             eprintln!("program {prog_path} does not parse: {e}");
             std::process::exit(2);
         }
     };
     // Caller-mounted scope constraints — a file that does not read or parse
     // is an invocation error, like the program itself.
-    let scopes = arg(&args, "--scopes").map(|path| {
+    let scope = arg(&args, "--scopes").map(|path| {
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
             eprintln!("cannot read {path}: {e}");
             std::process::exit(2)
@@ -219,19 +364,42 @@ fn main() {
             std::process::exit(2)
         })
     });
-    for err in check_program(&prog) {
-        eprintln!("check: {err}"); // ill-formed program: report, still run —
-    } // hook semantics prefer degrade-over-deny at invocation time.
+    let scopes = scope.as_ref().map(Scope::compile);
+    let prog = prog.compile();
+    // Ill-formed program: report and, in observational mode, still run —
+    // hook semantics prefer degrade-over-deny at invocation time. In
+    // fail-closed mode a program that cannot pass its own static checks
+    // cannot produce a trustworthy decision, so the guard denies instead.
+    let check_errors: Vec<String> = check_program(&prog)
+        .into_iter()
+        .map(|err| {
+            eprintln!("check: {err}");
+            format!("check: {err}")
+        })
+        .collect();
+    if fail_closed && !check_errors.is_empty() {
+        deny(
+            &deny_ctx,
+            "guard program failed static checks",
+            check_errors,
+        );
+    }
 
     let mut state = State::load(Path::new(&dir), &session);
+    let loaded = state.clone();
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let rsp = run_program_with_deadline(&prog, event, &payload, &mut state, deadline);
 
     // Timeout: fail-open, and commit nothing — a partial fold is not a
     // decision. The verdict carries the budget and the timeout violation.
+    // In fail-closed mode an unfinished guard cannot grant anything either;
+    // the denial goes out through the host's own contract.
     if rsp.timed_out {
         for v in &rsp.violations {
             eprintln!("violation: {v}");
+        }
+        if fail_closed {
+            deny(&deny_ctx, "guard evaluation timed out", rsp.violations);
         }
         eprintln!("invocation timeout: fail-open; no state or effects committed");
         println!("{{}}");
@@ -252,15 +420,41 @@ fn main() {
     // Mounted scope rulings join the program's response — same monoid, so a
     // scope deny still outranks a program approve. A timed-out fold already
     // returned above: fail-open never reaches the scope gate.
+    //
+    // A program rewrite changes the input the host will actually run, so
+    // the mounted scopes are re-evaluated against the effective payload —
+    // otherwise a rewrite could carry the invocation outside the mounted
+    // restrictions after the original request passed them.
     let rsp = match &scopes {
-        Some(scope) => rsp.merge(scope.evaluate(&payload, &state)),
+        Some(scope) => {
+            let rsp = rsp.merge(scope.evaluate(&payload, &state));
+            if rsp.patch.is_empty() {
+                rsp
+            } else {
+                let mut effective = payload.clone();
+                if let Some(input) = effective
+                    .as_object_mut()
+                    .map(|o| {
+                        o.entry(String::from("tool_input"))
+                            .or_insert(Value::Object(Map::new()))
+                    })
+                    .and_then(Value::as_object_mut)
+                {
+                    for (k, v) in &rsp.patch {
+                        input.insert(k.clone(), v.clone());
+                    }
+                }
+                rsp.merge(scope.evaluate(&effective, &state))
+            }
+        }
         None => rsp,
     };
 
     // Emit first: if the host cannot express the response, nothing commits —
     // no checkpoints consumed, no journal lines, no spawns. Refusal is
     // reported on stderr, a fail-open `{}` reaches the host, and the verdict
-    // keeps the structured refusal reasons.
+    // keeps the structured refusal reasons. Fail-closed delivers the same
+    // refusal as a denial instead of letting the action continue.
     let contract = match emit(&harness, event, &rsp) {
         Ok(c) => c,
         Err(refused) => {
@@ -271,6 +465,13 @@ fn main() {
             }
             for v in &rsp.violations {
                 eprintln!("violation: {v}");
+            }
+            if fail_closed {
+                deny(
+                    &deny_ctx,
+                    "guard response could not be emitted by the host",
+                    rsp.violations,
+                );
             }
             println!("{{}}");
             let mut verdict = Verdict::from_response(
@@ -287,8 +488,12 @@ fn main() {
             return;
         }
     };
-    if let Err(e) = state.save(Path::new(&dir), &session) {
-        eprintln!("state save failed: {e}");
+    // Commit only on a real change or a first-ever checkpoint: read-only
+    // events skip the serialize+rename entirely.
+    if state != loaded || !State::path_in(Path::new(&dir), &session).exists() {
+        if let Err(e) = state.save(Path::new(&dir), &session) {
+            eprintln!("state save failed: {e}");
+        }
     }
     // Perform the returned intents: journal lines append, spawns detach.
     for (sink, fields) in &rsp.journal {

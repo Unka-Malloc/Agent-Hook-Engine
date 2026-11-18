@@ -81,6 +81,11 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
     };
     let followup_as_context = partial(ActionKind::Followup);
     let system_as_context = partial(ActionKind::SystemMessage);
+    // A forward reaches the wire only through the native review channel —
+    // on the generic dialect that is the permissionDecision slot, which
+    // exists only on events with a pending action the host can hold for
+    // review. Set by the decision arm below; `None` when emission refused.
+    let mut forward_review: Option<String> = None;
     let mut contexts = rsp.contexts.clone();
     if followup_as_context {
         contexts.extend(rsp.followups.iter().map(|f| format!("[followup] {f}")));
@@ -254,20 +259,44 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                         o.insert("reason".into(), rsp.reasons.join("\n").into());
                     }
                 }
-                // Escalation lowers onto the dialect's `ask` verdict; the
-                // validator identity rides the reason channel and the
-                // structured hso slot for read-back parity.
+                // Escalation lowers onto the native review channel: the
+                // dialect's `permissionDecision: "ask"` inside
+                // hookSpecificOutput — the documented field the host's
+                // permission machinery actually consults. That channel
+                // exists only on events with a pending action; anywhere
+                // else a forward would be recorded as delivered while the
+                // host simply proceeds, so emission refuses instead. The
+                // validator identity and context ride the reason and the
+                // structured hso slots so the caller can tell "ask the
+                // user" apart from "hand off to an external validator" and
+                // take over the escalation itself.
                 Decision::Forward => {
-                    o.insert("decision".into(), "ask".into());
+                    if !matches!(
+                        ev,
+                        HookEvent::PreToolUse
+                            | HookEvent::PermissionRequest
+                            | HookEvent::PreShellExec
+                            | HookEvent::PreMcpExec
+                    ) {
+                        return Err(vec![format!(
+                            "forward has no native review channel on {harness} {ev:?} — refusing to emit"
+                        )]);
+                    }
                     let mut reason = rsp.reasons.clone();
                     reason.extend(
                         rsp.forwards
                             .iter()
                             .map(|f| format!("[forward] {}", f.validator)),
                     );
-                    if !reason.is_empty() {
-                        o.insert("reason".into(), reason.join("\n").into());
+                    // The dialect's review verdict the host permission
+                    // machinery consults, plus the structured hso slots
+                    // a caller reading the contract back can take over.
+                    o.insert("decision".into(), "ask".into());
+                    let joined = reason.join("\n");
+                    if !joined.is_empty() {
+                        o.insert("reason".into(), joined.clone().into());
                     }
+                    forward_review = Some(joined);
                 }
                 Decision::None => {}
             }
@@ -281,6 +310,32 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
             // pass-through — hosts expect it populated unconditionally.
             let mut hso = Map::new();
             hso.insert("hookEventName".into(), caps.event_name(ev).into());
+            if let Some(reason) = &forward_review {
+                // The native review verdict plus every validator the
+                // response escalated to — structured, so a caller that
+                // takes over the handoff keeps the validators and their
+                // contexts, not just the rendered reason text.
+                hso.insert("permissionDecision".into(), "ask".into());
+                if !reason.is_empty() {
+                    hso.insert("permissionDecisionReason".into(), reason.clone().into());
+                }
+                hso.insert(
+                    "forwards".into(),
+                    Value::Array(
+                        rsp.forwards
+                            .iter()
+                            .map(|f| {
+                                let mut t = Map::new();
+                                t.insert("validator".into(), f.validator.clone().into());
+                                if let Some(context) = &f.context {
+                                    t.insert("context".into(), context.clone());
+                                }
+                                Value::Object(t)
+                            })
+                            .collect(),
+                    ),
+                );
+            }
             if !contexts.is_empty() {
                 hso.insert("additionalContext".into(), contexts.join("\n\n").into());
             }

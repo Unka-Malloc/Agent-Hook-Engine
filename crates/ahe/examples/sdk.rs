@@ -4,6 +4,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let program = model::Program::from_json(
         r#"{"name":"example","handlers":[{"on":"stop","steps":[{"op":"inject","text":"Fixture context."}]}]}"#,
     )?;
+    // Compile once up front: the checker and the evaluator share the
+    // compiled regex results (and their diagnostics) held by this object.
+    let program = program.compile();
     let errors = check::check_program(&program);
     if !errors.is_empty() {
         return Err(format!("{errors:?}").into());

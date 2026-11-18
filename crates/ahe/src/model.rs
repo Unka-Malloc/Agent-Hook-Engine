@@ -315,6 +315,228 @@ pub enum Expr {
     FiredCount,
 }
 
+// --------------------------- compiled patterns -----------------------------
+
+/// A borrowed table of pre-compiled `matches`/`replace` patterns, keyed by
+/// pattern text. A [`Compiled`] program builds one from the program text;
+/// scope rules and lifecycle bindings build their own so an evaluated
+/// expression never recompiles at event time and a bad pattern reports the
+/// same diagnostic at every use site.
+pub struct Patterns<'a> {
+    regexes: std::collections::HashMap<&'a str, Result<regex::Regex, String>>,
+}
+
+impl<'a> Patterns<'a> {
+    /// Compile each distinct pattern once; `Err` entries keep the
+    /// diagnostic so the checker and the evaluator report the same string.
+    pub fn compile(patterns: impl IntoIterator<Item = &'a str>) -> Self {
+        Patterns {
+            regexes: patterns
+                .into_iter()
+                .map(|p| (p, compile_regex(p)))
+                .collect(),
+        }
+    }
+
+    /// No known patterns — a `matches`/`replace` reports "not pre-compiled",
+    /// the same refusal a compiled program gives an absent pattern.
+    pub fn empty() -> Patterns<'static> {
+        Patterns {
+            regexes: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The compiled pattern — `Err` carries the shared diagnostic; `None`
+    /// means no compile pass collected this pattern.
+    pub(crate) fn expr_regex(&self, re: &str) -> Option<&Result<regex::Regex, String>> {
+        self.regexes.get(re)
+    }
+}
+
+fn compile_regex(pattern: &str) -> Result<regex::Regex, String> {
+    regex::Regex::new(pattern).map_err(|e| e.to_string())
+}
+
+/// Every `matches`/`replace` pattern text inside one expression.
+pub(crate) fn collect_expr<'a>(e: &'a Expr, patterns: &mut std::collections::HashSet<&'a str>) {
+    use Expr::*;
+    match e {
+        Matches { re, on } => {
+            patterns.insert(re.as_str());
+            collect_expr(on, patterns);
+        }
+        Replace { re, on, .. } => {
+            patterns.insert(re.as_str());
+            collect_expr(on, patterns);
+        }
+        Eq { a, b }
+        | Ne { a, b }
+        | Lt { a, b }
+        | Le { a, b }
+        | Gt { a, b }
+        | Ge { a, b }
+        | Contains { a, b }
+        | Add { a, b }
+        | Sub { a, b }
+        | Mul { a, b }
+        | Min { a, b }
+        | Max { a, b }
+        | FileTail { path: a, bytes: b } => {
+            collect_expr(a, patterns);
+            collect_expr(b, patterns);
+        }
+        Not { arg }
+        | Len { on: arg }
+        | Take { on: arg, .. }
+        | JsonExtract { on: arg }
+        | FileSize { path: arg }
+        | Field { on: arg, .. }
+        | ListCount { eq: arg, .. }
+        | CounterCount { prefix: arg } => collect_expr(arg, patterns),
+        CounterSum { prefix, ge, .. } => {
+            collect_expr(prefix, patterns);
+            if let Some(ge) = ge {
+                collect_expr(ge, patterns);
+            }
+        }
+        And { args } | Or { args } | Arr { args } | First { args } => {
+            for a in args {
+                collect_expr(a, patterns);
+            }
+        }
+        Format { vars, .. } => {
+            for e in vars.values() {
+                collect_expr(e, patterns);
+            }
+        }
+        Obj { fields } => {
+            for e in fields.values() {
+                collect_expr(e, patterns);
+            }
+        }
+        Lit { .. }
+        | Payload { .. }
+        | Checkpoint { .. }
+        | Counter { .. }
+        | Env { .. }
+        | Now
+        | ListLen { .. }
+        | ListCountMax { .. }
+        | ListLast { .. }
+        | ListUnique { .. }
+        | FiredCount => {}
+    }
+}
+
+/// Every `matches`/`replace` pattern text inside one text field.
+pub(crate) fn collect_text<'a>(t: &'a Text, patterns: &mut std::collections::HashSet<&'a str>) {
+    if let Text::Expr(e) = t {
+        collect_expr(e, patterns);
+    }
+}
+
+fn collect_steps<'a>(steps: &'a [Step], patterns: &mut std::collections::HashSet<&'a str>) {
+    for step in steps {
+        match step {
+            Step::Inject { text }
+            | Step::SystemMessage { text }
+            | Step::Block { reason: text }
+            | Step::Followup { text } => collect_text(text, patterns),
+            Step::Spawn { argv } | Step::Run { argv, .. } => {
+                for item in argv {
+                    if let ArgvItem::Expr(e) = item {
+                        collect_expr(e, patterns);
+                    }
+                }
+            }
+            Step::Journal { sink, fields } => {
+                collect_expr(sink, patterns);
+                collect_expr(fields, patterns);
+            }
+            Step::CheckpointSet { value, .. } | Step::ListPush { value, .. } => {
+                collect_expr(value, patterns);
+            }
+            Step::CounterAdd { name, delta } => {
+                collect_expr(name, patterns);
+                collect_expr(delta, patterns);
+            }
+            Step::CounterSet { name, value } => {
+                collect_expr(name, patterns);
+                collect_expr(value, patterns);
+            }
+            Step::Defer { resume } => collect_expr(resume, patterns),
+            Step::Forward { validator, context } => {
+                collect_expr(validator, patterns);
+                if let Some(context) = context {
+                    collect_expr(context, patterns);
+                }
+            }
+            Step::When { cond, then } => {
+                collect_expr(cond, patterns);
+                collect_steps(then, patterns);
+            }
+            Step::Once { then, .. } => collect_steps(then, patterns),
+            Step::Rewrite { .. } | Step::Approve => {}
+        }
+    }
+}
+
+// --------------------------- compiled program ------------------------------
+
+/// A program with every static regex already compiled — the checker and
+/// the evaluator share these results (and their error strings) instead of
+/// each paying the compile cost, so handlers that never run cost nothing
+/// extra and a pattern executed repeatedly reuses one `Regex` with its
+/// internal allocation reuse intact.
+pub struct Compiled<'p> {
+    program: &'p Program,
+    /// Handler matchers compiled in declaration order, parallel to
+    /// `program.handlers`.
+    matchers: Vec<Option<Result<regex::Regex, String>>>,
+    /// Every `matches`/`replace` pattern in the program, deduplicated by
+    /// pattern text — one compile serves every use site.
+    pub(crate) patterns: Patterns<'p>,
+}
+
+impl Program {
+    /// Compile every static pattern the program declares — handler matchers
+    /// plus `matches`/`replace` expressions — once, up front. Pass the result
+    /// to [`crate::check::check_program`] and [`crate::eval::run_program`].
+    pub fn compile(&self) -> Compiled<'_> {
+        let mut patterns = std::collections::HashSet::new();
+        for handler in &self.handlers {
+            collect_steps(&handler.steps, &mut patterns);
+        }
+        Compiled {
+            program: self,
+            matchers: self
+                .handlers
+                .iter()
+                .map(|h| h.matcher.as_deref().map(compile_regex))
+                .collect(),
+            patterns: Patterns::compile(patterns),
+        }
+    }
+}
+
+impl<'p> Compiled<'p> {
+    /// The program this view was compiled from.
+    pub fn program(&self) -> &'p Program {
+        self.program
+    }
+
+    /// The compiled expression pattern — `Err` carries the same diagnostic
+    /// the checker reports, so a bad pattern cannot fail twice differently.
+    pub(crate) fn expr_regex(&self, re: &str) -> Option<&Result<regex::Regex, String>> {
+        self.patterns.expr_regex(re)
+    }
+
+    /// The compiled matcher for `program.handlers[index]`, if it has one.
+    pub(crate) fn matcher(&self, index: usize) -> Option<&Result<regex::Regex, String>> {
+        self.matchers.get(index)?.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

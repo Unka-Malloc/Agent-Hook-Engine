@@ -17,7 +17,7 @@
 //! JSON(C) value at `at`, appending only entries the document does not
 //! already contain.
 
-use super::{scope_relative, Artifact, InstallationPlan, WriteMode};
+use super::{scope_relative, Artifact, InstallationPlan, WriteMode, ENGINE_NAMESPACE, LEDGER_DIR};
 use serde_json::{Map, Value};
 use std::fmt;
 use std::fs;
@@ -110,26 +110,76 @@ impl std::error::Error for ApplyError {
 }
 
 /// A file this call wrote, with the content it had before the write.
+/// `relative` is kept (not the resolved absolute path) so rollback
+/// re-resolves under the same confinement — a component swapped for a
+/// symlink mid-apply cannot steer the restore outside `root`.
 struct Applied {
-    path: PathBuf,
+    relative: PathBuf,
     original: Option<String>,
+}
+
+/// The pre-captured state of one artifact's target — the bytes plus the
+/// parsed document for merge targets — read once for a conflict pass and
+/// reused by [`apply_plan_prepared`] while the file is untouched.
+#[derive(Debug)]
+pub(crate) struct PreparedTarget {
+    /// The target's bytes (`None` when absent) or the read error.
+    pub(crate) read: io::Result<Option<String>>,
+    /// `read` parsed when the artifact is a merge — `None` on absent,
+    /// unreadable or unparseable documents; the parse error surfaces in
+    /// the conflict report or at apply, never twice.
+    pub(crate) doc: Option<Value>,
+}
+
+/// Read and parse every artifact target once — the shared pass a
+/// conflict check and the apply that follows it both draw on.
+pub(crate) fn prepare_targets(root: &Path, plan: &InstallationPlan) -> Vec<PreparedTarget> {
+    plan.artifacts
+        .iter()
+        .map(|artifact| {
+            let read = read_confined(root, &artifact.path);
+            let doc = match (&artifact.mode, &read) {
+                (WriteMode::JsonMerge { .. }, Ok(Some(text))) => parse_document(text).ok(),
+                _ => None,
+            };
+            PreparedTarget { read, doc }
+        })
+        .collect()
 }
 
 /// Apply every artifact under `root`, restoring already-written files if a
 /// later artifact fails.
 pub fn apply_plan(root: &Path, plan: &InstallationPlan) -> Result<ApplyReport, ApplyError> {
+    apply_plan_prepared(root, plan, &[])
+}
+
+/// [`apply_plan`] over targets [`prepare_targets`] already read: while a
+/// target still matches the prepared bytes the parsed document is reused
+/// instead of parsing the whole host configuration a second time; a
+/// target that changed since is re-read and re-parsed, so concurrent
+/// edits keep the same protection they always had.
+pub(crate) fn apply_plan_prepared(
+    root: &Path,
+    plan: &InstallationPlan,
+    prepared: &[PreparedTarget],
+) -> Result<ApplyReport, ApplyError> {
     let mut report = ApplyReport::default();
     let mut applied: Vec<Applied> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
 
-    for artifact in &plan.artifacts {
-        let path = target_path(root, artifact).map_err(|e| rollback(e, &applied))?;
+    for (index, artifact) in plan.artifacts.iter().enumerate() {
+        let path = target_path(root, artifact).map_err(|e| rollback(root, e, &applied))?;
         if !seen.insert(path.clone()) {
-            return Err(rollback(ApplyError::DuplicateArtifact { path }, &applied));
+            return Err(rollback(
+                root,
+                ApplyError::DuplicateArtifact { path },
+                &applied,
+            ));
         }
 
         let existing = read_existing(&path).map_err(|source| {
             rollback(
+                root,
                 ApplyError::Read {
                     path: path.clone(),
                     source,
@@ -137,8 +187,14 @@ pub fn apply_plan(root: &Path, plan: &InstallationPlan) -> Result<ApplyReport, A
                 &applied,
             )
         })?;
-        let desired = desired_content(existing.as_deref(), artifact, &path)
-            .map_err(|e| rollback(e, &applied))?;
+        let prepared_doc = prepared
+            .get(index)
+            .filter(|target| {
+                target.read.as_ref().ok().and_then(|t| t.as_deref()) == existing.as_deref()
+            })
+            .and_then(|target| target.doc.clone());
+        let desired = desired_content(existing.as_deref(), prepared_doc, artifact, &path)
+            .map_err(|e| rollback(root, e, &applied))?;
 
         if existing.as_deref() == Some(desired.as_str()) {
             report.unchanged.push(path);
@@ -149,8 +205,9 @@ pub fn apply_plan(root: &Path, plan: &InstallationPlan) -> Result<ApplyReport, A
             continue;
         }
 
-        if let Err(source) = write_atomic(&path, &desired) {
+        if let Err(source) = write_confined(root, &artifact.path, &desired) {
             return Err(rollback(
+                root,
                 ApplyError::Write {
                     path: path.clone(),
                     source,
@@ -159,7 +216,7 @@ pub fn apply_plan(root: &Path, plan: &InstallationPlan) -> Result<ApplyReport, A
             ));
         }
         applied.push(Applied {
-            path: path.clone(),
+            relative: artifact.path.clone(),
             original: existing,
         });
         report.changed.push(path);
@@ -167,18 +224,146 @@ pub fn apply_plan(root: &Path, plan: &InstallationPlan) -> Result<ApplyReport, A
     Ok(report)
 }
 
+/// Artifact targets are authorized against the install's own catalog:
+/// harness stores and engine-owned lifecycle specs. A plan deserialized
+/// from an untrusted file can never aim a hook fragment at the ledger
+/// that records the installation itself, nor at any other engine file —
+/// under the engine namespace only whole-file Creates inside the spec
+/// directory are legitimate.
 fn target_path(root: &Path, artifact: &Artifact) -> Result<PathBuf, ApplyError> {
     let Some(raw) = artifact.path.to_str() else {
         return Err(ApplyError::Scope {
             path: artifact.path.clone(),
         });
     };
-    if !scope_relative(raw) {
+    let in_scope = scope_relative(raw)
+        && (!artifact.path.starts_with(ENGINE_NAMESPACE)
+            || (artifact.path.starts_with(crate::lifecycle::SPEC_DIR)
+                && artifact.mode == WriteMode::Create
+                && !artifact.path.starts_with(LEDGER_DIR)));
+    if !in_scope {
         return Err(ApplyError::Scope {
             path: artifact.path.clone(),
         });
     }
-    Ok(root.join(&artifact.path))
+    confined_path(root, &artifact.path).map_err(|source| {
+        if source.kind() == io::ErrorKind::InvalidInput {
+            ApplyError::Scope {
+                path: artifact.path.clone(),
+            }
+        } else {
+            ApplyError::Read {
+                path: artifact.path.clone(),
+                source,
+            }
+        }
+    })
+}
+
+// ----------------------- root-confined file ops ---------------------------
+//
+// Artifact paths are textual and scope-checked, but `root.join(path)` alone
+// does not confine: a symlinked parent component lets a target cross the
+// declared root, and `fs::write` on a predictable temp name follows a
+// planted symlink. Every touch below resolves each path component with
+// no-follow handling, creates missing directories itself, and writes
+// exclusively-created temp files. Rollback and uninstall use the same
+// primitives, so a component swapped for a symlink mid-transaction refuses
+// rather than restoring outside the root.
+
+/// Resolve `relative` beneath `root`, refusing any existing component that
+/// is a symlink — parent directories and the target alike. Missing
+/// components resolve plainly for the caller to create.
+pub(crate) fn confined_path(root: &Path, relative: &Path) -> io::Result<PathBuf> {
+    let mut resolved = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("confined path {} is not root-relative", relative.display()),
+            ));
+        };
+        resolved.push(name);
+        match fs::symlink_metadata(&resolved) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("confined path {} crosses a symlink", resolved.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(resolved)
+}
+
+/// Create every missing directory component of `relative` under `root`
+/// with no-follow handling, returning the resolved directory.
+fn ensure_dir_confined(root: &Path, relative: &Path) -> io::Result<PathBuf> {
+    let mut resolved = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("confined path {} is not root-relative", relative.display()),
+            ));
+        };
+        resolved.push(name);
+        match fs::symlink_metadata(&resolved) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("confined path {} crosses a symlink", resolved.display()),
+                ));
+            }
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} exists and is not a directory", resolved.display()),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Owner-only by default: directories the engine creates —
+                // the ledger store above all — must not expose host
+                // configuration or rollback data to other local users.
+                #[cfg(unix)]
+                let created = {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new().mode(0o700).create(&resolved)
+                };
+                #[cfg(not(unix))]
+                let created = fs::create_dir(&resolved);
+                match created {
+                    Ok(()) => {}
+                    // Lost the race to a real directory — fine; to a
+                    // planted symlink — refuse.
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&resolved)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "confined path {} crosses a non-directory",
+                                    resolved.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(resolved)
+}
+
+/// `read_existing` under confinement — same `NotFound` → `None` contract.
+pub(crate) fn read_confined(root: &Path, relative: &Path) -> io::Result<Option<String>> {
+    read_existing(&confined_path(root, relative)?)
 }
 
 pub(crate) fn read_existing(path: &Path) -> io::Result<Option<String>> {
@@ -189,14 +374,85 @@ pub(crate) fn read_existing(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+/// Atomic write under confinement: missing parent directories are created
+/// component-wise without following links, the temp file is exclusively
+/// created (a planted file or symlink at the temp name is never written
+/// through), and the rename replaces `relative` atomically.
+pub(crate) fn write_confined(root: &Path, relative: &Path, content: &str) -> io::Result<()> {
+    let name = relative.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "artifact path has no file name",
+        )
+    })?;
+    let parent = ensure_dir_confined(root, relative.parent().unwrap_or(Path::new("")))?;
+    // A symlinked target is refused rather than atomically replaced: the
+    // engine only ever writes files it can reason about under the root.
+    let target = confined_path(root, relative)?;
+    // A replacement keeps the file's own mode — a restrictive host
+    // settings file is never widened; a fresh file (ledger records, new
+    // hooks) is owner-only rather than umask-default.
+    #[cfg(unix)]
+    let mode = fs::metadata(&target)
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o777
+        })
+        .unwrap_or(0o600);
+    for n in 0..64u32 {
+        let tmp = parent.join(format!(
+            ".{}.ahe-tmp-{}-{n}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+                }
+                use std::io::Write as _;
+                let result = file
+                    .write_all(content.as_bytes())
+                    .and_then(|()| fs::rename(&tmp, &target));
+                if result.is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+                return result;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free confined temp name",
+    ))
+}
+
+/// `fs::remove_file` under the same confinement — a component swapped for
+/// a symlink between apply and rollback refuses instead of deleting a file
+/// outside `root`.
+pub(crate) fn remove_confined(root: &Path, relative: &Path) -> io::Result<()> {
+    fs::remove_file(confined_path(root, relative)?)
+}
+
 fn desired_content(
     existing: Option<&str>,
+    existing_doc: Option<Value>,
     artifact: &Artifact,
     path: &Path,
 ) -> Result<String, ApplyError> {
     match &artifact.mode {
         WriteMode::Create => Ok(with_trailing_newline(&artifact.content)),
-        WriteMode::JsonMerge { at } => merge_document(existing, at, &artifact.content, path),
+        WriteMode::JsonMerge { at } => {
+            merge_document(existing, existing_doc, at, &artifact.content, path)
+        }
     }
 }
 
@@ -208,43 +464,19 @@ pub(crate) fn with_trailing_newline(content: &str) -> String {
     owned
 }
 
-pub(crate) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let name = path.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "artifact path has no file name",
-        )
-    })?;
-    let tmp = path.with_file_name(format!(
-        ".{}.ahe-tmp-{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let result = fs::write(&tmp, content).and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
-fn rollback(failure: ApplyError, applied: &[Applied]) -> ApplyError {
+fn rollback(root: &Path, failure: ApplyError, applied: &[Applied]) -> ApplyError {
     let mut failures = Vec::new();
     for entry in applied.iter().rev() {
         let outcome = match entry.original.as_deref() {
-            Some(text) => write_atomic(&entry.path, text),
-            None => match fs::remove_file(&entry.path) {
+            Some(text) => write_confined(root, &entry.relative, text),
+            None => match remove_confined(root, &entry.relative) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error),
             },
         };
         if let Err(error) = outcome {
-            failures.push(format!("{}: {error}", entry.path.display()));
+            failures.push(format!("{}: {error}", entry.relative.display()));
         }
     }
     if failures.is_empty() {
@@ -261,6 +493,7 @@ fn rollback(failure: ApplyError, applied: &[Applied]) -> ApplyError {
 
 fn merge_document(
     existing: Option<&str>,
+    existing_doc: Option<Value>,
     at: &str,
     fragment_text: &str,
     path: &Path,
@@ -292,10 +525,15 @@ fn merge_document(
         return Ok(rendered);
     };
 
-    let mut root = parse_document(text).map_err(|message| ApplyError::Parse {
-        path: path.to_owned(),
-        message,
-    })?;
+    // The prepared pass may already have parsed these exact bytes — reuse
+    // that document instead of paying the whole-document parse again.
+    let mut root = match existing_doc {
+        Some(doc) => doc,
+        None => parse_document(text).map_err(|message| ApplyError::Parse {
+            path: path.to_owned(),
+            message,
+        })?,
+    };
     let before = root.clone();
     merge_at(&mut root, at, &fragment).map_err(|message| ApplyError::Parse {
         path: path.to_owned(),
@@ -396,6 +634,9 @@ fn merge_values(base: &mut Value, incoming: &Value) {
 
 /// Render `new` by editing only the changed spans of `old`'s original text.
 /// Comments, key order and unrelated members outside those spans are kept.
+/// Members and elements `new` no longer carries — an uninstall's removed
+/// contributions — are cut with one separator comma, so surrounding
+/// comments and foreign edits survive byte-for-byte.
 fn render_preserving(
     text: &str,
     old: &Value,
@@ -433,6 +674,32 @@ fn render_preserving(
                     None => added.push((key, value)),
                 }
             }
+            // Members `new` dropped — delete each with the comma that
+            // separates it, keeping comments and every other member.
+            for (index, member) in members.iter().enumerate() {
+                if !old_map.contains_key(&member.key) || new_map.contains_key(&member.key) {
+                    continue;
+                }
+                let mut after = Scanner::at(segment, member.end);
+                after.skip()?;
+                let edit = if after.byte() == Some(b',') {
+                    (member.key_start, after.i + 1, String::new())
+                } else if index > 0 {
+                    // Last member, no trailing comma: cut the comma that
+                    // separated it from the previous member.
+                    let mut before = Scanner::at(segment, members[index - 1].end);
+                    before.skip()?;
+                    let start = if before.byte() == Some(b',') {
+                        before.i
+                    } else {
+                        member.key_start
+                    };
+                    (start, member.end, String::new())
+                } else {
+                    (member.key_start, member.end, String::new())
+                };
+                edits.push(edit);
+            }
             if !added.is_empty() {
                 let span = (0, segment.len());
                 let (position, insertion) = object_insertion(segment, &members, span, &added)?;
@@ -442,19 +709,71 @@ fn render_preserving(
         }
         (Value::Array(old_items), Value::Array(new_items)) => {
             let elements = Scanner::at(segment, 0).scan_array()?;
-            let added: Vec<&Value> = new_items
-                .iter()
-                .filter(|item| !old_items.contains(item))
-                .collect();
-            if added.is_empty() {
-                return Ok(segment.to_owned());
+            // Pair old elements with the new sequence in order — a kept
+            // item matches the next unmatched new item; anything else is
+            // a removal, cut with one separator comma.
+            let mut edits = Vec::new();
+            let mut cursor = 0usize;
+            for (index, ((start, end), item)) in elements.iter().zip(old_items.iter()).enumerate() {
+                let kept = new_items[cursor.min(new_items.len())..]
+                    .iter()
+                    .position(|kept| kept == item)
+                    .map(|offset| cursor + offset);
+                match kept {
+                    Some(at) => cursor = at + 1,
+                    None => {
+                        let mut after = Scanner::at(segment, *end);
+                        after.skip()?;
+                        let edit = if after.byte() == Some(b',') {
+                            // Element plus its trailing separator comma.
+                            (*start, after.i + 1, String::new())
+                        } else if index > 0 {
+                            // Last element without a trailing comma: cut
+                            // the comma that separated it from the
+                            // previous element.
+                            let mut before = Scanner::at(segment, elements[index - 1].1);
+                            before.skip()?;
+                            (
+                                if before.byte() == Some(b',') {
+                                    before.i
+                                } else {
+                                    *start
+                                },
+                                *end,
+                                String::new(),
+                            )
+                        } else {
+                            (*start, *end, String::new())
+                        };
+                        edits.push(edit);
+                    }
+                }
             }
-            let span = (0, segment.len());
-            let (position, insertion) = array_insertion(segment, &elements, span, &added)?;
-            apply_edits(segment, vec![(position, position, insertion)])
+            let added: Vec<&Value> = new_items[cursor.min(new_items.len())..].iter().collect();
+            if !added.is_empty() {
+                let span = (0, segment.len());
+                let (position, insertion) = array_insertion(segment, &elements, span, &added)?;
+                edits.push((position, position, insertion));
+            }
+            apply_edits(segment, edits)
         }
         _ => Ok(pretty_indented(new, "")),
     }
+}
+
+/// Re-render `new` over `text`'s original layout — the same span-preserving
+/// edit the merge path performs, shared with the uninstall path so removed
+/// contributions leave the surrounding document (comments included)
+/// byte-for-byte.
+pub(crate) fn render_document(text: &str, old: &Value, new: &Value) -> Result<String, String> {
+    let mut scanner = Scanner::at(text, 0);
+    let span = scanner.scan_value()?;
+    let rendered = render_preserving(text, old, new, span)?;
+    let mut output = String::with_capacity(text.len() + rendered.len());
+    output.push_str(&text[..span.0]);
+    output.push_str(&rendered);
+    output.push_str(&text[span.1..]);
+    Ok(output)
 }
 
 fn object_insertion(
@@ -579,6 +898,8 @@ fn pretty_indented(value: &Value, indent: &str) -> String {
 
 struct Member {
     key: String,
+    /// Where the member's key starts — a removal cuts from here.
+    key_start: usize,
     start: usize,
     end: usize,
 }
@@ -719,7 +1040,12 @@ impl<'a> Scanner<'a> {
             }
             self.i += 1;
             let (start, end) = self.scan_value()?;
-            members.push(Member { key, start, end });
+            members.push(Member {
+                key,
+                key_start,
+                start,
+                end,
+            });
             self.skip()?;
             match self.byte() {
                 Some(b',') => self.i += 1,
@@ -895,7 +1221,7 @@ mod tests {
             &[hook(HookEvent::PreToolUse, "guard.sh")],
         );
         let artifact = &plan.artifacts[0];
-        let merged = merge_document(Some(text), "hooks", &artifact.content, Path::new("x"))
+        let merged = merge_document(Some(text), None, "hooks", &artifact.content, Path::new("x"))
             .expect("merge document");
         assert!(merged.contains("// keep this comment"), "{merged}");
         assert!(merged.contains("// host hook below"), "{merged}");
@@ -911,7 +1237,8 @@ mod tests {
             "Stop": [{"hooks": [{"command": "a.sh"}]}]
         })
         .to_string();
-        let rendered = merge_document(Some(text), "", &fragment, Path::new("x")).expect("merge");
+        let rendered =
+            merge_document(Some(text), None, "", &fragment, Path::new("x")).expect("merge");
         assert!(rendered.starts_with("// header\n"), "{rendered}");
         assert!(rendered.ends_with("// footer\n"), "{rendered}");
         assert!(rendered.contains("// inside"), "{rendered}");
@@ -948,6 +1275,7 @@ mod tests {
         let plan = adapt(&harnesses::CLAUDE.surface, &[hook(HookEvent::Stop, "b.sh")]);
         let first = merge_document(
             Some(text),
+            None,
             "hooks",
             &plan.artifacts[0].content,
             Path::new("x"),
@@ -955,6 +1283,7 @@ mod tests {
         .expect("first merge");
         let second = merge_document(
             Some(&first),
+            None,
             "hooks",
             &plan.artifacts[0].content,
             Path::new("x"),

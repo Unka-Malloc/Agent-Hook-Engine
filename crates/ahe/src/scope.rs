@@ -16,7 +16,7 @@
 //! per host in [`crate::caps::ScopeCaps`].
 
 use crate::eval::{self, Decision, ForwardTarget, Response, State};
-use crate::model::{Expr, Text};
+use crate::model::{collect_expr, collect_text, Expr, Patterns, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -80,6 +80,25 @@ pub struct Scope {
     pub rules: Vec<ScopeRule>,
 }
 
+/// A rule with its static predicates already compiled — the reusable form
+/// a mounted scope keeps, so a dense event stream never recompiles a tool
+/// or path regex and an `args` expression resolves against the shared
+/// [`Patterns`] table instead of paying compile cost per event.
+struct PreparedRule<'s> {
+    rule: &'s ScopeRule,
+    tool: Option<Result<regex::Regex, String>>,
+    path: Option<Result<regex::Regex, String>>,
+}
+
+/// A mounted scope prepared once: compiled predicates per rule plus the
+/// pattern table covering every `args`/verdict expression. Compilation
+/// errors are kept and surface as `Unevaluable` with the same diagnostics
+/// a lazy compile would have produced.
+pub struct CompiledScope<'s> {
+    rules: Vec<PreparedRule<'s>>,
+    patterns: Patterns<'s>,
+}
+
 impl Scope {
     pub fn from_json(text: &str) -> serde_json::Result<Self> {
         serde_json::from_str(text)
@@ -90,13 +109,70 @@ impl Scope {
         self.rules.push(rule);
     }
 
+    /// Prepare every declared predicate and expression pattern once. A
+    /// caller that mounts a scope for more than one event holds the result
+    /// and calls [`CompiledScope::evaluate`] — compilation, including its
+    /// errors, is a mount-time cost, not a per-event cost.
+    pub fn compile(&self) -> CompiledScope<'_> {
+        let mut patterns = std::collections::HashSet::new();
+        for rule in &self.rules {
+            if let Some(args) = &rule.args {
+                collect_expr(args, &mut patterns);
+            }
+            for verdict in [Some(&rule.verdict), rule.on_unevaluable.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                match verdict {
+                    ScopeVerdict::Deny { reason } => collect_text(reason, &mut patterns),
+                    ScopeVerdict::Defer { resume } => collect_expr(resume, &mut patterns),
+                    ScopeVerdict::Forward { validator, context } => {
+                        collect_expr(validator, &mut patterns);
+                        if let Some(context) = context {
+                            collect_expr(context, &mut patterns);
+                        }
+                    }
+                    ScopeVerdict::Allow => {}
+                }
+            }
+        }
+        CompiledScope {
+            rules: self
+                .rules
+                .iter()
+                .map(|rule| PreparedRule {
+                    rule,
+                    tool: rule
+                        .tool
+                        .as_deref()
+                        .map(|re| regex::Regex::new(re).map_err(|e| e.to_string())),
+                    path: rule
+                        .path
+                        .as_ref()
+                        .map(|pred| regex::Regex::new(&pred.re).map_err(|e| e.to_string())),
+                })
+                .collect(),
+            patterns: Patterns::compile(patterns),
+        }
+    }
+
     /// Fold every mounted rule into one response — the caller merges it
-    /// into the program's response or emits it directly.
+    /// into the program's response or emits it directly. Convenience for a
+    /// one-shot evaluation; callers serving repeated events should hold
+    /// the [`CompiledScope`] instead.
+    pub fn evaluate(&self, p: &Value, s: &State) -> Response {
+        self.compile().evaluate(p, s)
+    }
+}
+
+impl<'s> CompiledScope<'s> {
+    /// Fold every mounted rule into one response against the prepared
+    /// predicates — mount order is preserved.
     pub fn evaluate(&self, p: &Value, s: &State) -> Response {
         let mut rsp = Response::default();
-        for rule in &self.rules {
-            if let Some(verdict) = rule_outcome(rule, p, s, &mut rsp.violations) {
-                apply(verdict, p, s, &mut rsp);
+        for prepared in &self.rules {
+            if let Some(verdict) = prepared.outcome(p, s, &self.patterns, &mut rsp.violations) {
+                apply(verdict, p, s, &self.patterns, &mut rsp);
             }
         }
         rsp
@@ -112,31 +188,17 @@ enum Predicate {
     Unevaluable(String),
 }
 
-fn re_match(re: &str, on: &str, dim: &str) -> Predicate {
-    match regex::Regex::new(re) {
-        Ok(re) if re.is_match(on) => Predicate::Holds,
+fn re_match(re: &Result<regex::Regex, String>, text: &str, dim: &str) -> Predicate {
+    match re {
+        Ok(re) if re.is_match(text) => Predicate::Holds,
         Ok(_) => Predicate::Misses,
-        Err(e) => Predicate::Unevaluable(format!("{dim}: invalid regex {re:?}: {e}")),
+        Err(e) => Predicate::Unevaluable(format!("{dim}: invalid regex: {e}")),
     }
 }
 
-fn tool_predicate(re: &str, p: &Value) -> Predicate {
-    let Some(tool) = eval::lookup(p, "tool_name").and_then(Value::as_str) else {
-        return Predicate::Unevaluable("tool: payload carries no tool_name".into());
-    };
-    re_match(re, tool, "tool")
-}
-
-fn path_predicate(pred: &PathPredicate, p: &Value) -> Predicate {
-    let Some(value) = eval::lookup(p, &pred.field).and_then(Value::as_str) else {
-        return Predicate::Unevaluable(format!("path: field {:?} is absent", pred.field));
-    };
-    re_match(&pred.re, value, "path")
-}
-
-fn args_predicate(e: &Expr, p: &Value, s: &State) -> Predicate {
+fn args_predicate(e: &Expr, p: &Value, s: &State, cx: &Patterns<'_>) -> Predicate {
     let mut violations = Vec::new();
-    let v = eval::eval(e, p, s, &mut violations);
+    let v = eval::eval(e, p, s, cx, &mut violations);
     if !violations.is_empty() {
         return Predicate::Unevaluable(format!("args: {}", violations.join("; ")));
     }
@@ -147,62 +209,92 @@ fn args_predicate(e: &Expr, p: &Value, s: &State) -> Predicate {
     }
 }
 
-/// The ruling a rule contributes: its `verdict` when every declared
-/// predicate holds, its `on_unevaluable` when one could not be evaluated,
-/// or abstention. A definite miss on any dimension settles the
-/// conjunction — degradation answers *unknown*, not *false*.
-fn rule_outcome<'a>(
-    rule: &'a ScopeRule,
-    p: &Value,
-    s: &State,
-    violations: &mut Vec<String>,
-) -> Option<&'a ScopeVerdict> {
-    let mut unevaluable = Vec::new();
-    let declared = [
-        rule.tool.as_ref().map(|re| tool_predicate(re, p)),
-        rule.path.as_ref().map(|pred| path_predicate(pred, p)),
-        rule.args.as_ref().map(|e| args_predicate(e, p, s)),
-    ];
-    for pred in declared.into_iter().flatten() {
-        match pred {
-            Predicate::Misses => return None,
-            Predicate::Unevaluable(why) => unevaluable.push(why),
-            Predicate::Holds => {}
+impl<'s> PreparedRule<'s> {
+    /// The ruling a rule contributes: its `verdict` when every declared
+    /// predicate holds, its `on_unevaluable` when one could not be
+    /// evaluated, or abstention. Dimensions evaluate lazily in
+    /// declaration-cost order — tool, then path, then args — and a definite
+    /// miss settles the conjunction immediately, so a rule that cannot
+    /// apply never pays for the dimensions it does not need (an `args`
+    /// expression may read payload files). `Unevaluable` is recorded and
+    /// evaluation continues: degradation answers *unknown*, not *false*.
+    fn outcome(
+        &self,
+        p: &Value,
+        s: &State,
+        cx: &Patterns<'_>,
+        violations: &mut Vec<String>,
+    ) -> Option<&'s ScopeVerdict> {
+        let rule = self.rule;
+        let mut unevaluable = Vec::new();
+        let dimensions = [
+            self.tool.as_ref().map(|re| {
+                match eval::lookup(p, "tool_name").and_then(Value::as_str) {
+                    Some(tool) => re_match(re, tool, "tool"),
+                    None => Predicate::Unevaluable("tool: payload carries no tool_name".into()),
+                }
+            }),
+            self.path
+                .as_ref()
+                .zip(rule.path.as_ref())
+                .map(
+                    |(re, pred)| match eval::lookup(p, &pred.field).and_then(Value::as_str) {
+                        Some(value) => re_match(re, value, "path"),
+                        None => Predicate::Unevaluable(format!(
+                            "path: field {:?} is absent",
+                            pred.field
+                        )),
+                    },
+                ),
+        ];
+        for predicate in dimensions.into_iter().flatten() {
+            match predicate {
+                Predicate::Misses => return None,
+                Predicate::Unevaluable(why) => unevaluable.push(why),
+                Predicate::Holds => {}
+            }
         }
+        if let Some(args) = &rule.args {
+            match args_predicate(args, p, s, cx) {
+                Predicate::Misses => return None,
+                Predicate::Unevaluable(why) => unevaluable.push(why),
+                Predicate::Holds => {}
+            }
+        }
+        if unevaluable.is_empty() {
+            return Some(&rule.verdict);
+        }
+        violations.push(format!(
+            "scope rule {:?}: unevaluable predicate(s): {}",
+            rule.name,
+            unevaluable.join("; ")
+        ));
+        rule.on_unevaluable.as_ref()
     }
-    if unevaluable.is_empty() {
-        return Some(&rule.verdict);
-    }
-    violations.push(format!(
-        "scope rule {:?}: unevaluable predicate(s): {}",
-        rule.name,
-        unevaluable.join("; ")
-    ));
-    rule.on_unevaluable.as_ref()
 }
 
-fn apply(verdict: &ScopeVerdict, p: &Value, s: &State, rsp: &mut Response) {
+fn apply(verdict: &ScopeVerdict, p: &Value, s: &State, cx: &Patterns<'_>, rsp: &mut Response) {
     match verdict {
         ScopeVerdict::Allow => rsp.decision = rsp.decision.max(Decision::Approve),
         ScopeVerdict::Deny { reason } => {
             rsp.decision = Decision::Block;
             rsp.reasons
-                .push(eval::eval_text(reason, p, s, &mut rsp.violations));
+                .push(eval::eval_text(reason, p, s, cx, &mut rsp.violations));
         }
         ScopeVerdict::Defer { resume } => {
             rsp.decision = rsp.decision.max(Decision::Defer);
-            let payload = eval::eval(resume, p, s, &mut rsp.violations);
+            let payload = eval::eval(resume, p, s, cx, &mut rsp.violations);
             rsp.defers.push(payload);
         }
         ScopeVerdict::Forward { validator, context } => {
             rsp.decision = rsp.decision.max(Decision::Forward);
-            let validator = match eval::eval(validator, p, s, &mut rsp.violations) {
+            let validator = match eval::eval(validator, p, s, cx, &mut rsp.violations) {
                 Value::String(t) => t,
                 other => other.to_string(),
             };
             let context = context
                 .as_ref()
-                .map(|c| eval::eval(c, p, s, &mut rsp.violations));
+                .map(|c| eval::eval(c, p, s, cx, &mut rsp.violations));
             rsp.forwards.push(ForwardTarget { validator, context });
         }
     }

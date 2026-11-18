@@ -27,7 +27,7 @@
 use crate::eval::{self, State};
 use crate::install::{self, harnesses, Artifact, HookDecl, HookIntent, HookSurface, WriteMode};
 use crate::install::{HookEvent, InstallationPlan, Support};
-use crate::model::Expr;
+use crate::model::{collect_expr, Expr, Patterns};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -541,19 +541,9 @@ fn expand_home(path: &str) -> PathBuf {
 }
 
 fn token_dir(state_dir: &Path, session: &str) -> PathBuf {
-    let safe: String = session
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
     state_dir
         .join("lifecycle-tokens")
-        .join(if safe.is_empty() { "default" } else { &safe })
+        .join(eval::encode_component(session))
 }
 
 fn token_base(spec: &Spec) -> String {
@@ -583,6 +573,7 @@ fn claim_guard(
     payload: &Value,
     state: &State,
     dir: &Path,
+    cx: &Patterns<'_>,
     diagnostics: &mut Vec<String>,
 ) -> Result<bool, std::io::Error> {
     let base = token_base(spec);
@@ -591,22 +582,13 @@ fn claim_guard(
         Guard::OncePerSession => claim_token(dir, &format!("{base}.once")),
         Guard::OncePer { key } => {
             let mut violations = Vec::new();
-            let key = eval::eval(key, payload, state, &mut violations);
+            let key = eval::eval(key, payload, state, cx, &mut violations);
             diagnostics.extend(violations);
             let key = match key {
                 Value::String(s) => s,
                 other => other.to_string(),
             };
-            let safe: String = key
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
+            let safe = eval::encode_component(&key);
             claim_token(dir, &format!("{base}-{}.once", &safe[..safe.len().min(64)]))
         }
         Guard::AtMost { n } => {
@@ -624,13 +606,14 @@ fn eval_condition(
     spec: &Spec,
     payload: &Value,
     state: &State,
+    cx: &Patterns<'_>,
     diagnostics: &mut Vec<String>,
 ) -> bool {
     match &spec.binding.condition {
         None => true,
         Some(cond) => {
             let mut violations = Vec::new();
-            let value = eval::eval(cond, payload, state, &mut violations);
+            let value = eval::eval(cond, payload, state, cx, &mut violations);
             diagnostics.extend(violations);
             eval::truthy(&value)
         }
@@ -784,6 +767,17 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
     let mut state = State::load(state_dir, session);
     *state.counters.entry(spec.seen_key()).or_insert(0) += 1;
 
+    // The condition and guard-key expressions are binding-fixed: compile
+    // their patterns once for this invocation rather than per evaluation.
+    let mut pattern_set = std::collections::HashSet::new();
+    if let Some(cond) = &spec.binding.condition {
+        collect_expr(cond, &mut pattern_set);
+    }
+    if let Guard::OncePer { key } = &spec.binding.guard {
+        collect_expr(key, &mut pattern_set);
+    }
+    let patterns = Patterns::compile(pattern_set);
+
     let skip = |state: &State, skipped: Skip, diagnostics: Vec<String>| FireOutcome {
         fired: false,
         skipped: Some(skipped),
@@ -797,12 +791,12 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
         },
     };
 
-    if !eval_condition(spec, payload, &state, &mut diagnostics) {
+    if !eval_condition(spec, payload, &state, &patterns, &mut diagnostics) {
         return skip(&state, Skip::ConditionFalse, diagnostics);
     }
 
     let dir = token_dir(state_dir, session);
-    match claim_guard(spec, payload, &state, &dir, &mut diagnostics) {
+    match claim_guard(spec, payload, &state, &dir, &patterns, &mut diagnostics) {
         Ok(true) => {}
         Ok(false) => return skip(&state, Skip::Guarded, diagnostics),
         Err(e) => {

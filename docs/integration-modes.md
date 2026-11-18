@@ -84,8 +84,8 @@ custody; the host must authorize the program and its declared commands.
 
 ```sh
 ahe run --program program.json --harness devin --event stop \
-    --state-dir state [--timeout-ms 5000] [--verdict verdict.json] \
-    [--scopes scopes.json] < event.json
+    --state-dir state [--session ID] [--timeout-ms 5000] \
+    [--verdict verdict.json] [--scopes scopes.json] [--fail-closed] < event.json
 ```
 
 `--scopes FILE` mounts caller-declared scope rules (`{"rules": [...]}` —
@@ -114,8 +114,24 @@ invocation. A timed-out invocation is fail-open: stdout is `{}`,
 no `State` is saved, no returned journal/spawn effect is performed, and the
 partial fold is discarded. `run` children may already have executed during
 evaluation; timeout does not roll them back. Without the flag there is no
-invocation-wide bound — each `run` child keeps its own declared/default
-bound, which also bounds that child's stdout drain.
+invocation-wide bound — each `run` child keeps its own declared
+`timeout_ms` (which also bounds that child's stdout drain), and a step that
+declares none runs to completion: no undocumented default bound discards a
+legitimate long-running result.
+
+`--session ID` binds state to a trusted session identifier instead of
+the host-supplied payload field. Either way the id is encoded into a
+collision-safe file name — two distinct sessions can never share, overwrite
+or lose one checkpoint file.
+
+`--fail-closed` turns the invocation into the guard itself: any failure to
+produce a contract — an unreadable or unparseable program, static check
+errors, an evaluation timeout, an emitter refusal — is delivered as the
+harness's own denial contract instead of a pass-through `{}`. If the host
+surface cannot express a denial at all, the CLI exits 2 after printing
+`{}`, and the documented guard treats a nonzero exit as deny. Keep the
+default fail-open mode for observational hooks; enforcement hooks should
+pass `--fail-closed` and treat a nonzero exit as deny.
 
 `--verdict PATH` writes one host-independent JSON conclusion atomically
 (temp file + rename) after evaluation. It is the A4AA-facing result channel
@@ -154,7 +170,9 @@ The CLI's diagnostic policy differs from an SDK host that rejects errors:
   returned journal/spawn effects. Run children may already have executed
   during evaluation; refusal does not roll them back.
 - A timeout prints its diagnostics and **`{}`** with successful process
-  status (fail-open), and commits no state or returned effects.
+  status (fail-open), and commits no state or returned effects. With
+  `--fail-closed` the same diagnostics accompany the harness's denial
+  contract instead.
 - A block or allow is a successful evaluation (`exit 0`); its decision and
   reason are structured in the contract and, when requested, the verdict.
 - On accepted emission, the CLI saves session state and executes returned
@@ -174,13 +192,22 @@ read the verdict for its own accounting:
 
 ```sh
 ahe run --program guard.json --harness claude --event pre_tool_use \
-    --state-dir "$STATE" --timeout-ms 5000 --verdict "$VERDICT" < event.json
+    --state-dir "$STATE" --session "$SESSION" --timeout-ms 5000 \
+    --verdict "$VERDICT" --fail-closed < event.json
 
 jq -r 'if .blocked then "block: \(.reasons | join("; "))"
        elif .timed_out then "timeout: fail-open"
        elif .emitted then "allow/observe: \(.decision)"
        else "refused: \(.violations | join("; "))" end' "$VERDICT"
 ```
+
+A guard used as a veto hook passes `--fail-closed`: a timeout, an invalid
+program or an emission refusal reaches the host as its own denial contract
+rather than a `{}` that releases the veto. If the invocation itself exits
+nonzero — or the surface cannot express a denial and the CLI falls back to
+exit 2 — the caller treats the failed invocation as deny. `run` children
+may already have executed during evaluation; denial does not roll them
+back.
 
 `crates/ahe/tests/a4aa_integration.rs` pins this handoff: install-plan
 command shape, structured block/allow reasons, bounded fail-open timeout,

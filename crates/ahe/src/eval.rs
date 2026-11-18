@@ -6,20 +6,22 @@
 //! `journal` are returned as *intents* (the host shim performs the side
 //! effect); `run` actually executes because its stdout must merge.
 
-use crate::model::{Expr, Program, Step};
+use crate::model::{Compiled, Expr, Patterns, Step};
 use crate::HookEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// Per-session mutable state — the `Σ` of the spec. Serializes directly;
 /// adding a field keeps persistence in sync automatically, and
 /// `serde(default)` keeps files written by older versions loadable.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct State {
     pub checkpoints: BTreeMap<String, Value>,
@@ -62,23 +64,33 @@ pub fn session_key(p: &Value) -> String {
     .unwrap_or_else(|| "default".into())
 }
 
+/// Encode an untrusted identifier (session id, guard key) into a filename
+/// component. Every byte outside `[A-Za-z0-9._-]` becomes `%XX`; the mapping
+/// is injective, so two distinct ids can never collide on one state file and
+/// no id can spell `../`, a path separator, or an empty name.
+pub(crate) fn encode_component(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for &b in id.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if out.is_empty() {
+        "default".to_owned()
+    } else {
+        out
+    }
+}
+
 impl State {
-    /// `<dir>/<session>.json` — the session key comes from a semi-trusted
-    /// payload field, so filename-hostile characters are whitelisted to
-    /// `_` and `../` can never escape the state directory.
+    /// `<dir>/<encoded-session>.json` — the session key comes from a
+    /// semi-trusted payload field or a CLI flag, so it is percent-encoded
+    /// into one filename component: distinct sessions never share a file and
+    /// no session escapes the state directory.
     pub fn path_in(dir: &std::path::Path, session: &str) -> std::path::PathBuf {
-        let safe: String = session
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let safe = if safe.is_empty() { "default" } else { &safe };
-        dir.join(format!("{safe}.json"))
+        dir.join(format!("{}.json", encode_component(session)))
     }
 
     /// Load the persisted session state; a missing or corrupt file starts
@@ -97,14 +109,34 @@ impl State {
         })
     }
 
-    /// Persist atomically (temp + rename): a crashed invocation never
-    /// half-writes a checkpoint.
+    /// Persist atomically: an exclusively-created temp in the separate
+    /// `.ahe-tmp` namespace (so a session id can never name the tempfile or
+    /// collide with another writer) renamed over the session file — a
+    /// crashed invocation never half-writes a checkpoint.
     pub fn save(&self, dir: &std::path::Path, session: &str) -> std::io::Result<()> {
+        use std::io::Write;
         std::fs::create_dir_all(dir)?;
+        let tmpdir = dir.join(".ahe-tmp");
+        std::fs::create_dir_all(&tmpdir)?;
         let v = serde_json::to_value(self).map_err(std::io::Error::other)?;
-        let tmp = dir.join(format!(".{}.tmp", std::process::id()));
-        std::fs::write(&tmp, v.to_string())?;
-        std::fs::rename(tmp, State::path_in(dir, session))
+        let body = v.to_string();
+        for attempt in 0..64u32 {
+            let tmp = tmpdir.join(format!("{}-{attempt}.json", std::process::id()));
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .and_then(|mut f| f.write_all(body.as_bytes()));
+            match written {
+                Ok(()) => return std::fs::rename(tmp, State::path_in(dir, session)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not claim an exclusive state tempfile",
+        ))
     }
 }
 
@@ -209,6 +241,66 @@ pub(crate) fn truthy(v: &Value) -> bool {
     !matches!(v, Value::Null | Value::Bool(false))
 }
 
+/// Borrowed structural-equality key for `serde_json::Value` — `Value` has
+/// no `Hash`, so high-cardinality list statistics would otherwise pay an
+/// O(n·u) structural-compare per element. The hash mirrors `==` one way:
+/// equal values must hash equal (numbers hash by f64 value, which is
+/// consistent under either representation- or numeric-equality semantics;
+/// `-0.0` normalizes to `0.0` since `f64 ==` equates them).
+struct VKey<'a>(&'a Value);
+
+impl Hash for VKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.0 {
+            Value::Null => state.write_u8(0),
+            Value::Bool(b) => {
+                state.write_u8(1);
+                b.hash(state);
+            }
+            Value::Number(n) => {
+                state.write_u8(2);
+                let f = n.as_f64().unwrap_or(f64::NAN);
+                let bits = if f == 0.0 || f.is_nan() {
+                    0
+                } else {
+                    f.to_bits()
+                };
+                state.write_u64(bits);
+            }
+            Value::String(t) => {
+                state.write_u8(3);
+                t.hash(state);
+            }
+            Value::Array(items) => {
+                state.write_u8(4);
+                items.len().hash(state);
+                for item in items {
+                    VKey(item).hash(state);
+                }
+            }
+            Value::Object(fields) => {
+                state.write_u8(5);
+                fields.len().hash(state);
+                // Canonical key order so equal objects hash equal whatever
+                // the map's internal ordering is.
+                let mut pairs: Vec<_> = fields.iter().collect();
+                pairs.sort_by_key(|(a, _)| *a);
+                for (k, v) in pairs {
+                    k.hash(state);
+                    VKey(v).hash(state);
+                }
+            }
+        }
+    }
+}
+
+impl PartialEq for VKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for VKey<'_> {}
+
 fn snake(s: &str) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -267,7 +359,9 @@ fn ord(l: &Value, r: &Value, v: &mut Vec<String>, what: &str) -> Option<std::cmp
 }
 
 /// `⟦expr⟧_{p,Σ}` — total; ill-typed forms yield `false` + a violation.
-pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
+/// `cx` is the borrowed pattern table the caller compiled up front: a
+/// program's [`Compiled`] table, a mounted scope's, or a binding's.
+pub fn eval(e: &Expr, p: &Value, s: &State, cx: &Patterns<'_>, v: &mut Vec<String>) -> Value {
     use Expr::*;
     match e {
         Lit { v } => v.clone(),
@@ -275,10 +369,10 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
         Checkpoint { key } => s.checkpoints.get(key).cloned().unwrap_or(Value::Null),
         Counter { name } => Value::from(*s.counters.get(name).unwrap_or(&0)),
         Env { name } => std::env::var(name).map(Value::from).unwrap_or(Value::Null),
-        Eq { a, b } => Value::from(eval(a, p, s, v) == eval(b, p, s, v)),
-        Ne { a, b } => Value::from(eval(a, p, s, v) != eval(b, p, s, v)),
+        Eq { a, b } => Value::from(eval(a, p, s, cx, v) == eval(b, p, s, cx, v)),
+        Ne { a, b } => Value::from(eval(a, p, s, cx, v) != eval(b, p, s, cx, v)),
         Lt { a, b } | Le { a, b } | Gt { a, b } | Ge { a, b } => {
-            let (l, r) = (eval(a, p, s, v), eval(b, p, s, v));
+            let (l, r) = (eval(a, p, s, cx, v), eval(b, p, s, cx, v));
             Value::from(match ord(&l, &r, v, "ordering comparison") {
                 None => false,
                 Some(o) => match e {
@@ -290,7 +384,7 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
             })
         }
         Contains { a, b } => {
-            let (h, n) = (eval(a, p, s, v), eval(b, p, s, v));
+            let (h, n) = (eval(a, p, s, cx, v), eval(b, p, s, cx, v));
             Value::from(match (h, n) {
                 (Value::String(h), Value::String(n)) => h.contains(&n),
                 (Value::Array(h), n) => h.contains(&n),
@@ -301,7 +395,7 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
             })
         }
         Matches { re, on } => {
-            let target = eval(on, p, s, v);
+            let target = eval(on, p, s, cx, v);
             // Non-strings match against their compact JSON form — a regex over
             // a tool_response object means "does the response look like X".
             let text = match target.as_str() {
@@ -312,20 +406,24 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
                 }
                 None => target.to_string(),
             };
-            let hit = match regex::Regex::new(re) {
-                Ok(r) => r.is_match(&text),
-                Err(e) => {
+            let hit = match cx.expr_regex(re) {
+                Some(Ok(r)) => r.is_match(&text),
+                Some(Err(e)) => {
                     v.push(format!("matches: invalid regex {re:?}: {e}"));
+                    false
+                }
+                None => {
+                    v.push(format!("matches: regex {re:?} was not pre-compiled"));
                     false
                 }
             };
             Value::from(hit)
         }
-        And { args } => Value::from(args.iter().all(|a| truthy(&eval(a, p, s, v)))),
-        Or { args } => Value::from(args.iter().any(|a| truthy(&eval(a, p, s, v)))),
-        Not { arg } => Value::from(!truthy(&eval(arg, p, s, v))),
+        And { args } => Value::from(args.iter().all(|a| truthy(&eval(a, p, s, cx, v)))),
+        Or { args } => Value::from(args.iter().any(|a| truthy(&eval(a, p, s, cx, v)))),
+        Not { arg } => Value::from(!truthy(&eval(arg, p, s, cx, v))),
         Add { a, b } | Sub { a, b } | Mul { a, b } | Min { a, b } | Max { a, b } => {
-            let (x, y) = (eval(a, p, s, v), eval(b, p, s, v));
+            let (x, y) = (eval(a, p, s, cx, v), eval(b, p, s, cx, v));
             match (x.as_f64(), y.as_f64()) {
                 (Some(x), Some(y)) => Value::from(match e {
                     Add { .. } => x + y,
@@ -346,7 +444,7 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
                 .map(|d| d.as_secs() as f64)
                 .unwrap_or(0.0),
         ),
-        Len { on } => match eval(on, p, s, v) {
+        Len { on } => match eval(on, p, s, cx, v) {
             Value::String(t) => Value::from(t.chars().count()),
             Value::Array(a) => Value::from(a.len()),
             Value::Object(o) => Value::from(o.len()),
@@ -355,7 +453,7 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
                 Value::Null
             }
         },
-        Take { n, on } => match eval(on, p, s, v) {
+        Take { n, on } => match eval(on, p, s, cx, v) {
             Value::String(t) => Value::from(t.chars().take(*n as usize).collect::<String>()),
             other => {
                 v.push(format!("take: {other} is not a string"));
@@ -363,11 +461,15 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
             }
         },
         Replace { re, with, on } => {
-            let t = eval(on, p, s, v);
-            match (regex::Regex::new(re), t.as_str()) {
-                (Ok(r), Some(t)) => Value::from(r.replace_all(t, with.as_str()).to_string()),
-                (Err(e), _) => {
+            let t = eval(on, p, s, cx, v);
+            match (cx.expr_regex(re), t.as_str()) {
+                (Some(Ok(r)), Some(t)) => Value::from(r.replace_all(t, with.as_str()).to_string()),
+                (Some(Err(e)), _) => {
                     v.push(format!("replace: invalid regex {re:?}: {e}"));
+                    Value::Null
+                }
+                (None, _) => {
+                    v.push(format!("replace: regex {re:?} was not pre-compiled"));
                     Value::Null
                 }
                 (_, None) => {
@@ -377,7 +479,7 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
             }
         }
         FileTail { path, bytes } => {
-            let (path, bytes) = (eval(path, p, s, v), eval(bytes, p, s, v));
+            let (path, bytes) = (eval(path, p, s, cx, v), eval(bytes, p, s, cx, v));
             let read = || -> Option<String> {
                 let mut f = std::fs::File::open(path.as_str()?).ok()?;
                 let size = f.metadata().ok()?.len();
@@ -392,7 +494,7 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
         Format { template, vars } => {
             let mut out = template.clone();
             for (k, e) in vars {
-                let val = match eval(e, p, s, v) {
+                let val = match eval(e, p, s, cx, v) {
                     Value::String(s) => s,
                     other => other.to_string(),
                 };
@@ -403,17 +505,17 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
         Obj { fields } => Value::Object(
             fields
                 .iter()
-                .map(|(k, e)| (k.clone(), eval(e, p, s, v)))
+                .map(|(k, e)| (k.clone(), eval(e, p, s, cx, v)))
                 .collect(),
         ),
-        Arr { args } => Value::Array(args.iter().map(|a| eval(a, p, s, v)).collect()),
+        Arr { args } => Value::Array(args.iter().map(|a| eval(a, p, s, cx, v)).collect()),
         Field { on, path } => {
-            let base = eval(on, p, s, v);
+            let base = eval(on, p, s, cx, v);
             lookup(&base, path).cloned().unwrap_or(Value::Null)
         }
         ListLen { key } => Value::from(s.lists.get(key).map(Vec::len).unwrap_or(0)),
         ListCount { key, eq } => {
-            let needle = eval(eq, p, s, v);
+            let needle = eval(eq, p, s, cx, v);
             Value::from(
                 s.lists
                     .get(key)
@@ -425,16 +527,16 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
             s.lists
                 .get(key)
                 .map(|l| {
-                    let mut seen: Vec<&Value> = Vec::new();
-                    l.iter()
-                        .filter(|x| {
-                            let new = !seen.contains(x);
-                            seen.push(x);
-                            new
-                        })
-                        .map(|x| l.iter().filter(|y| *y == x).count())
-                        .max()
-                        .unwrap_or(0)
+                    // One pass, one count per structural value — the maximum
+                    // multiplicity falls out without re-scanning the list.
+                    let mut counts: HashMap<VKey, usize> = HashMap::new();
+                    let mut max = 0;
+                    for x in l {
+                        let c = counts.entry(VKey(x)).or_default();
+                        *c += 1;
+                        max = max.max(*c);
+                    }
+                    max
                 })
                 .unwrap_or(0),
         ),
@@ -445,11 +547,11 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
             .cloned()
             .unwrap_or(Value::Null),
         CounterSum { prefix, ge, offset } => {
-            let prefix = eval(prefix, p, s, v);
+            let prefix = eval(prefix, p, s, cx, v);
             let prefix = prefix.as_str().unwrap_or_default().to_string();
             let threshold = ge
                 .as_ref()
-                .map(|g| eval(g, p, s, v).as_f64().unwrap_or(0.0));
+                .map(|g| eval(g, p, s, cx, v).as_f64().unwrap_or(0.0));
             let off = offset.unwrap_or(0);
             Value::from(
                 s.counters
@@ -462,7 +564,7 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
             )
         }
         CounterCount { prefix } => {
-            let prefix = eval(prefix, p, s, v);
+            let prefix = eval(prefix, p, s, cx, v);
             let prefix = prefix.as_str().unwrap_or_default().to_string();
             Value::from(
                 s.counters
@@ -476,11 +578,9 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
             s.lists
                 .get(key)
                 .map(|l| {
-                    let mut seen: Vec<&Value> = Vec::new();
+                    let mut seen: HashSet<VKey> = HashSet::new();
                     for x in l {
-                        if !seen.contains(&x) {
-                            seen.push(x);
-                        }
+                        seen.insert(VKey(x));
                     }
                     seen.len()
                 })
@@ -488,20 +588,21 @@ pub fn eval(e: &Expr, p: &Value, s: &State, v: &mut Vec<String>) -> Value {
         ),
         First { args } => args
             .iter()
-            .map(|a| eval(a, p, s, v))
+            .map(|a| eval(a, p, s, cx, v))
             .find(|x| !x.is_null())
             .unwrap_or(Value::Null),
-        FileSize { path } => eval(path, p, s, v)
+        FileSize { path } => eval(path, p, s, cx, v)
             .as_str()
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| Value::from(m.len()))
             .unwrap_or(Value::from(0)),
         JsonExtract { on } => {
-            let t = eval(on, p, s, v);
+            static JSON_OBJECT: LazyLock<regex::Regex> =
+                LazyLock::new(|| regex::Regex::new(r"(?s)\{.*\}").expect("static pattern"));
+            let t = eval(on, p, s, cx, v);
             let s = t.as_str().unwrap_or_default();
-            let found = regex::Regex::new(r"(?s)\{.*\}")
-                .ok()
-                .and_then(|r| r.find(s))
+            let found = JSON_OBJECT
+                .find(s)
                 .and_then(|m| serde_json::from_str::<Value>(m.as_str()).ok());
             match found {
                 Some(j) => j,
@@ -604,18 +705,56 @@ fn from_contract(v: &Value, violations: &mut Vec<String>) -> Response {
     r
 }
 
-/// Bounded `run` child: stdin gets the event payload, stdout parses through
-/// `from_contract` and merges. Timeout/crash contributes ∅ + a violation.
+/// Kill a `run` child and, where the platform gives one, its whole tree.
+/// On unix the child spawns in its own process group (pgid = pid), so
+/// signalling the group takes background descendants down with it: an
+/// exited shell can no longer leave a pipe-holding grandchild that keeps
+/// the drain thread accumulating output nobody consumes.
+#[cfg(unix)]
+fn kill_tree(child: &mut Child) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    unsafe {
+        kill(-(child.id() as i32), SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_tree(child: &mut Child) {
+    // std exposes no job-object equivalent; the direct child is killed and
+    // the bounded drain abandonment keeps the deadline honest.
+    let _ = child.kill();
+}
+
+type Helper = Option<std::thread::JoinHandle<()>>;
+
+/// Reap the read/write helpers after the child is gone: the pipes are
+/// closed by then (or killed with the tree), so the joins return promptly
+/// instead of leaving threads and fds behind in an embedded host.
+fn join_helpers(reader: std::thread::JoinHandle<()>, writer: Helper) {
+    let _ = reader.join();
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+}
+
+/// `run` child: stdin gets the event payload, stdout parses through
+/// `from_contract` and merges. A failed child (nonzero exit, spawn or wait
+/// failure, broken or stalled drain) contributes ∅ + a violation — partial
+/// output is never accepted as a contract or a capture.
 ///
-/// `deadline` is the invocation budget: the child's declared bound is capped
-/// by the remaining budget, so a global timeout also kills a child that was
-/// declared to run longer. A child killed for the invocation budget is
-/// reported as such rather than as its own `timeout_ms`. The same effective
-/// bound covers the stdout drain: an exited child whose descendant keeps the
-/// inherited pipe open cannot extend the invocation past its budget.
+/// The effective bound is the tighter of the step's declared `timeout_ms`
+/// and the remaining invocation `deadline` budget; with neither declared
+/// the child runs to completion — an absent bound must not discard a
+/// legitimately long result, only the caller's explicit limits do. A child
+/// killed for the invocation budget reports `timed_out` so the caller can
+/// fail the whole fold.
 fn run_child(
     argv: &[String],
-    timeout_ms: u64,
+    timeout_ms: Option<u64>,
     deadline: Option<Instant>,
     payload: &Value,
     capture: bool,
@@ -625,7 +764,7 @@ fn run_child(
         v.push("run: empty argv".into());
         return Response::default();
     };
-    let bound_ms = match deadline {
+    let (bound_ms, capped) = match deadline {
         Some(deadline) if Instant::now() >= deadline => {
             v.push(format!(
                 "run {head}: invocation deadline exhausted before spawn"
@@ -639,21 +778,31 @@ fn run_child(
             let remaining = deadline
                 .duration_since(Instant::now())
                 .as_millis()
-                .min(u128::from(timeout_ms))
+                .min(u128::from(u64::MAX))
                 .max(1) as u64;
-            timeout_ms.min(remaining)
+            let declared = timeout_ms.unwrap_or(u64::MAX);
+            // `capped` — the kill, if any, comes from the invocation budget
+            // only when the deadline is the tighter of the two bounds; a
+            // child's own declared timeout firing first is not an
+            // invocation timeout.
+            (Some(declared.min(remaining)), remaining < declared)
         }
-        None => timeout_ms,
+        None => (timeout_ms, false),
     };
-    let capped = bound_ms < timeout_ms;
-    let deadline_budget = Duration::from_millis(bound_ms);
-    let mut child = match Command::new(head)
+    let bound = bound_ms.map(Duration::from_millis);
+    let mut command = Command::new(head);
+    command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        // Own process group: cancelling this child cancels its tree.
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
             v.push(format!("run {head}: spawn failed: {e}"));
@@ -661,122 +810,188 @@ fn run_child(
         }
     };
     // The stdin write can block if the child never reads it and the payload
-    // exceeds the pipe buffer — so it runs on its own thread and the deadline
-    // still bounds the whole exchange (kill closes the pipe, the writer
-    // thread exits on the resulting EPIPE).
-    if let Some(mut stdin) = child.stdin.take() {
+    // exceeds the pipe buffer — so it runs on its own thread and the bound
+    // still bounds the whole exchange (a kill closes the pipe, the writer
+    // exits on the resulting EPIPE).
+    let writer = child.stdin.take().map(|mut stdin| {
         let bytes = payload.to_string().into_bytes();
         std::thread::spawn(move || {
             let _ = stdin.write_all(&bytes);
-        });
-    }
+        })
+    });
     let mut out = child.stdout.take().expect("piped stdout");
-    // The reader reports EOF over a channel so the *drain* is budgeted too:
+    // The reader owns the pipe and reports the *complete* read result over a
+    // channel: a read error or a truncated buffer is a violation, never
+    // accepted output. Channelling EOF also lets a bound cover the drain —
     // a shell can exit while a descendant keeps the inherited stdout pipe
     // open, and joining the reader directly would let that descendant hold
     // the invocation past its deadline.
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        let _ = tx.send(b);
+        let r = out.read_to_end(&mut b).map(|_| b);
+        let _ = tx.send(r);
     });
     let t0 = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if t0.elapsed() < deadline_budget => {
-                std::thread::sleep(Duration::from_millis(5))
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                // Reap the child so a timeout does not leave a zombie when
-                // the engine is embedded rather than exiting immediately.
-                let _ = child.wait();
-                if capped {
-                    v.push(format!(
-                        "run {head}: invocation deadline reached after {bound_ms}ms"
-                    ));
-                } else {
-                    v.push(format!("run {head}: timed out after {bound_ms}ms"));
-                }
-                // A capped kill consumed the invocation budget, not just the
-                // child's own declared bound: propagate the flag even if the
-                // caller's clock has not crossed the exact deadline yet.
-                return Response {
-                    timed_out: capped,
-                    ..Default::default()
-                };
-            }
-            Err(e) => {
-                v.push(format!("run {head}: wait failed: {e}"));
-                return Response::default();
-            }
-        }
+    enum Exit {
+        Exited(std::process::ExitStatus),
+        TimedOut,
+        Failed(std::io::Error),
     }
-    // EOF is part of the child exchange: it must arrive inside the same
-    // bound as the child itself. `try_recv` first so a result already
-    // queued at the deadline is not lost to a zero-length timeout.
-    let drain_budget = deadline_budget.saturating_sub(t0.elapsed());
-    let recv = match rx.try_recv() {
-        Ok(bytes) => Ok(bytes),
-        Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
-        Err(TryRecvError::Empty) => rx.recv_timeout(drain_budget),
+    let exit = match bound {
+        // No bound declared anywhere: wait for completion. The caller's own
+        // cancellation (closing the pipe, killing this process) still ends
+        // the wait — it is not an engine-imposed cutoff.
+        None => match child.wait() {
+            Ok(status) => Exit::Exited(status),
+            Err(e) => Exit::Failed(e),
+        },
+        Some(budget) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Exit::Exited(status),
+                Ok(None) if t0.elapsed() < budget => std::thread::sleep(Duration::from_millis(5)),
+                Ok(None) => break Exit::TimedOut,
+                Err(e) => break Exit::Failed(e),
+            }
+        },
     };
-    let bytes = match recv {
-        Ok(bytes) => {
-            let _ = reader.join();
-            bytes
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            let _ = reader.join();
-            Vec::new()
-        }
-        Err(RecvTimeoutError::Timeout) => {
-            // A descendant still owns the write end. Abandon the drain
-            // instead of blocking on it; the partial output is not a
-            // trustworthy contract, so the child contributes ∅.
+    let bound_ms = bound_ms.unwrap_or_default();
+    match exit {
+        Exit::TimedOut => {
+            kill_tree(&mut child);
+            // Reap the child so a timeout does not leave a zombie when the
+            // engine is embedded rather than exiting immediately; the dead
+            // tree's pipe then reaches EOF and the helpers finish instead of
+            // accumulating unread output.
+            let _ = child.wait();
+            let _ = rx.recv_timeout(Duration::from_secs(1));
+            join_helpers(reader, writer);
             if capped {
                 v.push(format!(
-                    "run {head}: invocation deadline reached while draining stdout after {bound_ms}ms"
+                    "run {head}: invocation deadline reached after {bound_ms}ms"
                 ));
             } else {
-                v.push(format!(
-                    "run {head}: stdout still open after {bound_ms}ms; output discarded"
-                ));
+                v.push(format!("run {head}: timed out after {bound_ms}ms"));
             }
-            return Response {
+            // A capped kill consumed the invocation budget, not just the
+            // child's own declared bound: propagate the flag even if the
+            // caller's clock has not crossed the exact deadline yet.
+            Response {
                 timed_out: capped,
                 ..Default::default()
-            };
-        }
-    };
-    match serde_json::from_slice::<Value>(&bytes) {
-        Ok(j) => {
-            let mut r = from_contract(&j, v);
-            r.captured = Some(j);
-            r
-        }
-        Err(_) if capture => {
-            // Data-returning child: prose output is still the datum — the
-            // program extracts with `json_extract` et al.
-            Response {
-                captured: Some(Value::from(String::from_utf8_lossy(&bytes).into_owned())),
-                ..Default::default()
             }
         }
-        Err(e) => {
-            v.push(format!("run {head}: stdout is not a response: {e}"));
+        Exit::Failed(e) => {
+            kill_tree(&mut child);
+            let _ = child.wait();
+            join_helpers(reader, writer);
+            v.push(format!("run {head}: wait failed: {e}"));
             Response::default()
+        }
+        Exit::Exited(status) => {
+            // EOF is part of the child exchange: under a bound it must
+            // arrive inside the same budget (`try_recv` first so a result
+            // already queued at the deadline is not lost to a zero-length
+            // timeout); unbounded, it is awaited like the child itself.
+            enum Drain {
+                Done(std::io::Result<Vec<u8>>),
+                Stalled,
+                Lost,
+            }
+            let drain = match bound {
+                Some(budget) => {
+                    let drain_budget = budget.saturating_sub(t0.elapsed());
+                    match rx.try_recv() {
+                        Ok(r) => Drain::Done(r),
+                        Err(TryRecvError::Disconnected) => Drain::Lost,
+                        Err(TryRecvError::Empty) => match rx.recv_timeout(drain_budget) {
+                            Ok(r) => Drain::Done(r),
+                            Err(RecvTimeoutError::Timeout) => Drain::Stalled,
+                            Err(RecvTimeoutError::Disconnected) => Drain::Lost,
+                        },
+                    }
+                }
+                None => rx.recv().map(Drain::Done).unwrap_or(Drain::Lost),
+            };
+            let bytes = match drain {
+                Drain::Done(Err(e)) => {
+                    join_helpers(reader, writer);
+                    v.push(format!("run {head}: stdout read failed: {e}"));
+                    return Response::default();
+                }
+                Drain::Done(Ok(bytes)) => bytes,
+                Drain::Stalled => {
+                    // A descendant still owns the write end: kill the tree
+                    // so the pipe reaches EOF and the reader is reaped —
+                    // abandoning the drain would leave a thread buffering
+                    // unconsumed output.
+                    kill_tree(&mut child);
+                    let _ = child.wait();
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    join_helpers(reader, writer);
+                    if capped {
+                        v.push(format!(
+                            "run {head}: invocation deadline reached while draining stdout after {bound_ms}ms"
+                        ));
+                    } else {
+                        v.push(format!(
+                            "run {head}: stdout still open after {bound_ms}ms; output discarded"
+                        ));
+                    }
+                    return Response {
+                        timed_out: capped,
+                        ..Default::default()
+                    };
+                }
+                Drain::Lost => {
+                    join_helpers(reader, writer);
+                    v.push(format!("run {head}: stdout reader was lost"));
+                    return Response::default();
+                }
+            };
+            join_helpers(reader, writer);
+            // A helper that failed after producing output is not a verdict:
+            // only a successful exit with a complete read may merge.
+            if !status.success() {
+                v.push(format!(
+                    "run {head}: exited with {status}; output not accepted"
+                ));
+                return Response::default();
+            }
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(j) => {
+                    let mut r = from_contract(&j, v);
+                    r.captured = Some(j);
+                    r
+                }
+                Err(_) if capture => {
+                    // Data-returning child: prose output is still the
+                    // datum — the program extracts with `json_extract` et al.
+                    Response {
+                        captured: Some(Value::from(String::from_utf8_lossy(&bytes).into_owned())),
+                        ..Default::default()
+                    }
+                }
+                Err(e) => {
+                    v.push(format!("run {head}: stdout is not a response: {e}"));
+                    Response::default()
+                }
+            }
         }
     }
 }
 
 /// Evaluate an argv element; non-strings serialize compact (JSON).
-fn argv_of(item: &crate::model::ArgvItem, p: &Value, s: &State, v: &mut Vec<String>) -> String {
+fn argv_of(
+    item: &crate::model::ArgvItem,
+    p: &Value,
+    s: &State,
+    cx: &Patterns<'_>,
+    v: &mut Vec<String>,
+) -> String {
     match item {
         crate::model::ArgvItem::Lit(t) => t.clone(),
-        crate::model::ArgvItem::Expr(e) => match eval(e, p, s, v) {
+        crate::model::ArgvItem::Expr(e) => match eval(e, p, s, cx, v) {
             Value::String(t) => t,
             other => other.to_string(),
         },
@@ -787,11 +1002,12 @@ pub(crate) fn eval_text(
     t: &crate::model::Text,
     p: &Value,
     s: &State,
+    cx: &Patterns<'_>,
     v: &mut Vec<String>,
 ) -> String {
     match t {
         crate::model::Text::Lit(t) => t.clone(),
-        crate::model::Text::Expr(e) => match eval(e, p, s, v) {
+        crate::model::Text::Expr(e) => match eval(e, p, s, cx, v) {
             Value::String(s) => s,
             other => other.to_string(),
         },
@@ -816,6 +1032,7 @@ fn exec_steps(
     steps: &[Step],
     p: &Value,
     s: &mut State,
+    cx: &Patterns<'_>,
     rsp: &mut Response,
     deadline: Option<Instant>,
 ) {
@@ -826,31 +1043,33 @@ fn exec_steps(
         }
         match step {
             Step::Inject { text } => {
-                let t = eval_text(text, p, s, &mut rsp.violations);
+                let t = eval_text(text, p, s, cx, &mut rsp.violations);
                 rsp.contexts.push(t);
             }
             Step::SystemMessage { text } => {
-                let t = eval_text(text, p, s, &mut rsp.violations);
+                let t = eval_text(text, p, s, cx, &mut rsp.violations);
                 rsp.system.push(t);
             }
             Step::Block { reason } => {
                 rsp.decision = Decision::Block;
                 rsp.reasons
-                    .push(eval_text(reason, p, s, &mut rsp.violations));
+                    .push(eval_text(reason, p, s, cx, &mut rsp.violations));
             }
             Step::Approve => rsp.decision = rsp.decision.max(Decision::Approve),
             Step::Defer { resume } => {
                 rsp.decision = rsp.decision.max(Decision::Defer);
-                let payload = eval(resume, p, s, &mut rsp.violations);
+                let payload = eval(resume, p, s, cx, &mut rsp.violations);
                 rsp.defers.push(payload);
             }
             Step::Forward { validator, context } => {
                 rsp.decision = rsp.decision.max(Decision::Forward);
-                let target = match eval(validator, p, s, &mut rsp.violations) {
+                let target = match eval(validator, p, s, cx, &mut rsp.violations) {
                     Value::String(t) => t,
                     other => other.to_string(),
                 };
-                let context = context.as_ref().map(|c| eval(c, p, s, &mut rsp.violations));
+                let context = context
+                    .as_ref()
+                    .map(|c| eval(c, p, s, cx, &mut rsp.violations));
                 rsp.forwards.push(ForwardTarget {
                     validator: target,
                     context,
@@ -858,12 +1077,12 @@ fn exec_steps(
             }
             Step::Rewrite { patch } => rsp.patch.extend(patch.clone()),
             Step::Followup { text } => {
-                let t = eval_text(text, p, s, &mut rsp.violations);
+                let t = eval_text(text, p, s, cx, &mut rsp.violations);
                 rsp.followups.push(t);
             }
             Step::Spawn { argv } => rsp.spawns.push(
                 argv.iter()
-                    .map(|a| argv_of(a, p, s, &mut rsp.violations))
+                    .map(|a| argv_of(a, p, s, cx, &mut rsp.violations))
                     .collect(),
             ),
             Step::Run {
@@ -873,11 +1092,11 @@ fn exec_steps(
             } => {
                 let argv: Vec<String> = argv
                     .iter()
-                    .map(|a| argv_of(a, p, s, &mut rsp.violations))
+                    .map(|a| argv_of(a, p, s, cx, &mut rsp.violations))
                     .collect();
                 let child = run_child(
                     &argv,
-                    timeout_ms.unwrap_or(15_000),
+                    *timeout_ms,
                     deadline,
                     p,
                     capture.is_some(),
@@ -890,10 +1109,14 @@ fn exec_steps(
                     mark_timed_out(rsp);
                 }
                 match capture {
-                    // Data-returning child: raw stdout JSON into state.
+                    // Data-returning child: raw stdout JSON into state. A
+                    // failed child captures nothing — the checkpoint keeps
+                    // its previous value rather than gaining a fabricated
+                    // null downstream steps could mistake for data.
                     Some(key) => {
-                        s.checkpoints
-                            .insert(key.clone(), child.captured.unwrap_or(Value::Null));
+                        if let Some(captured) = child.captured {
+                            s.checkpoints.insert(key.clone(), captured);
+                        }
                     }
                     // Contract-returning child: merge its response.
                     None => *rsp = std::mem::take(rsp).merge(child),
@@ -907,8 +1130,8 @@ fn exec_steps(
                 }
             }
             Step::Journal { sink, fields } => {
-                let path = eval(sink, p, s, &mut rsp.violations);
-                let rec = eval(fields, p, s, &mut rsp.violations);
+                let path = eval(sink, p, s, cx, &mut rsp.violations);
+                let rec = eval(fields, p, s, cx, &mut rsp.violations);
                 let rec = match rec {
                     Value::Object(o) => o,
                     other => {
@@ -923,27 +1146,31 @@ fn exec_steps(
                 }
             }
             Step::CheckpointSet { key, value } => {
-                let val = eval(value, p, s, &mut rsp.violations);
+                let val = eval(value, p, s, cx, &mut rsp.violations);
                 s.checkpoints.insert(key.clone(), val);
             }
             Step::CounterAdd { name, delta } => {
-                let key = match eval(name, p, s, &mut rsp.violations) {
+                let key = match eval(name, p, s, cx, &mut rsp.violations) {
                     Value::String(s) => s,
                     other => other.to_string(),
                 };
-                let d = eval(delta, p, s, &mut rsp.violations).as_i64().unwrap_or(0);
+                let d = eval(delta, p, s, cx, &mut rsp.violations)
+                    .as_i64()
+                    .unwrap_or(0);
                 *s.counters.entry(key).or_insert(0) += d;
             }
             Step::CounterSet { name, value } => {
-                let key = match eval(name, p, s, &mut rsp.violations) {
+                let key = match eval(name, p, s, cx, &mut rsp.violations) {
                     Value::String(s) => s,
                     other => other.to_string(),
                 };
-                let val = eval(value, p, s, &mut rsp.violations).as_i64().unwrap_or(0);
+                let val = eval(value, p, s, cx, &mut rsp.violations)
+                    .as_i64()
+                    .unwrap_or(0);
                 s.counters.insert(key, val);
             }
             Step::ListPush { key, value, max } => {
-                let val = eval(value, p, s, &mut rsp.violations);
+                let val = eval(value, p, s, cx, &mut rsp.violations);
                 let l = s.lists.entry(key.clone()).or_default();
                 l.push(val);
                 if let Some(max) = max {
@@ -952,35 +1179,38 @@ fn exec_steps(
                 }
             }
             Step::When { cond, then } => {
-                if truthy(&eval(cond, p, s, &mut rsp.violations)) {
-                    exec_steps(then, p, s, rsp, deadline);
+                if truthy(&eval(cond, p, s, cx, &mut rsp.violations)) {
+                    exec_steps(then, p, s, cx, rsp, deadline);
                 }
             }
             Step::Once { key, then } => {
                 if s.fired.insert(key.clone()) {
-                    exec_steps(then, p, s, rsp, deadline);
+                    exec_steps(then, p, s, cx, rsp, deadline);
                 }
             }
         }
     }
 }
 
-fn matcher_matches(m: &str, p: &Value, v: &mut Vec<String>) -> bool {
+fn matcher_matches(cx: &Compiled<'_>, index: usize, p: &Value, v: &mut Vec<String>) -> bool {
     let Some(tool) = lookup(p, "tool_name").and_then(Value::as_str) else {
         return false;
     };
-    match regex::Regex::new(m) {
-        Ok(re) => re.is_match(tool),
-        Err(e) => {
-            v.push(format!("matcher {m:?}: invalid regex: {e}"));
+    match cx.matcher(index) {
+        Some(Ok(re)) => re.is_match(tool),
+        Some(Err(e)) => {
+            v.push(format!("matcher: invalid regex: {e}"));
             false
         }
+        // Reachable only if the handler declared a matcher the compile pass
+        // did not collect — unreachable through `run_program_with_deadline`.
+        None => false,
     }
 }
 
 /// `⟦program⟧_e` — ordered fold of matching handlers; Theorem 3
 /// (determinism) holds for fixed payload and child outputs.
-pub fn run_program(prog: &Program, ev: HookEvent, p: &Value, s: &mut State) -> Response {
+pub fn run_program(prog: &Compiled<'_>, ev: HookEvent, p: &Value, s: &mut State) -> Response {
     run_program_with_deadline(prog, ev, p, s, None)
 }
 
@@ -993,24 +1223,28 @@ pub fn run_program(prog: &Program, ev: HookEvent, p: &Value, s: &mut State) -> R
 /// the partial response — callers must treat it as fail-open and commit
 /// nothing.
 pub fn run_program_with_deadline(
-    prog: &Program,
+    prog: &Compiled<'_>,
     ev: HookEvent,
     p: &Value,
     s: &mut State,
     deadline: Option<Instant>,
 ) -> Response {
     let mut rsp = Response::default();
-    for h in prog.handlers.iter().filter(|h| h.on == ev) {
+    for (index, h) in prog
+        .program()
+        .handlers
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.on == ev)
+    {
         if expired(deadline) {
             mark_timed_out(&mut rsp);
             break;
         }
-        if let Some(m) = &h.matcher {
-            if !matcher_matches(m, p, &mut rsp.violations) {
-                continue;
-            }
+        if h.matcher.is_some() && !matcher_matches(prog, index, p, &mut rsp.violations) {
+            continue;
         }
-        exec_steps(&h.steps, p, s, &mut rsp, deadline);
+        exec_steps(&h.steps, p, s, &prog.patterns, &mut rsp, deadline);
         if rsp.timed_out {
             break;
         }
@@ -1025,6 +1259,7 @@ pub fn run_program_with_deadline(
 mod tests {
     use super::*;
     use crate::model::Handler;
+    use crate::model::Program;
     use serde_json::json;
 
     fn prog(steps: Vec<Step>) -> Program {
@@ -1107,7 +1342,7 @@ mod tests {
         ]);
         let mut s = State::default();
         let r = run_program(
-            &p,
+            &p.compile(),
             HookEvent::Stop,
             &json!({"tool_name": "deploy", "tool_input": {"env": "prod"}}),
             &mut s,
@@ -1214,7 +1449,7 @@ mod tests {
         ]);
         let run = || {
             let mut s = State::default();
-            run_program(&p, HookEvent::Stop, &json!({}), &mut s)
+            run_program(&p.compile(), HookEvent::Stop, &json!({}), &mut s)
         };
         assert_eq!(run(), run()); // Theorem 3
     }
@@ -1226,8 +1461,8 @@ mod tests {
             then: vec![Step::Inject { text: "hi".into() }],
         }]);
         let mut s = State::default();
-        let r1 = run_program(&p, HookEvent::Stop, &json!({}), &mut s);
-        let r2 = run_program(&p, HookEvent::Stop, &json!({}), &mut s);
+        let r1 = run_program(&p.compile(), HookEvent::Stop, &json!({}), &mut s);
+        let r2 = run_program(&p.compile(), HookEvent::Stop, &json!({}), &mut s);
         assert_eq!(r1.contexts, ["hi"]);
         assert!(r2.contexts.is_empty()); // Theorem 5
     }
@@ -1240,7 +1475,13 @@ mod tests {
             b: Expr::Lit { v: json!(3) }.into(),
         };
         assert_eq!(
-            eval(&e, &json!({}), &State::default(), &mut v),
+            eval(
+                &e,
+                &json!({}),
+                &State::default(),
+                &prog(vec![]).compile().patterns,
+                &mut v
+            ),
             json!(false)
         );
         assert_eq!(v.len(), 1); // observable, not stuck
@@ -1278,7 +1519,7 @@ mod tests {
             capture: None,
         }]);
         let mut s = State::default();
-        let r = run_program(&p, HookEvent::Stop, &json!({}), &mut s);
+        let r = run_program(&p.compile(), HookEvent::Stop, &json!({}), &mut s);
         assert_eq!(
             r.decision,
             Decision::Block,
@@ -1300,7 +1541,7 @@ mod tests {
             capture: None,
         }]);
         let mut s = State::default();
-        let r = run_program(&p, HookEvent::Stop, &json!({}), &mut s);
+        let r = run_program(&p.compile(), HookEvent::Stop, &json!({}), &mut s);
         assert_eq!(r.decision, Decision::None); // dead child → ∅
         assert!(!r.violations.is_empty());
     }
@@ -1335,7 +1576,7 @@ mod tests {
         let mut s = State::default();
         let started = Instant::now();
         let r = run_program_with_deadline(
-            &p,
+            &p.compile(),
             HookEvent::Stop,
             &json!({}),
             &mut s,
@@ -1384,7 +1625,7 @@ mod tests {
         let mut s = State::default();
         let started = Instant::now();
         let r = run_program_with_deadline(
-            &p,
+            &p.compile(),
             HookEvent::Stop,
             &json!({}),
             &mut s,
@@ -1412,7 +1653,7 @@ mod tests {
         }]);
         let mut s = State::default();
         let r = run_program_with_deadline(
-            &p,
+            &p.compile(),
             HookEvent::Stop,
             &json!({}),
             &mut s,
@@ -1436,9 +1677,227 @@ mod tests {
         let deadline = Instant::now()
             .checked_sub(Duration::from_millis(1))
             .unwrap();
-        let r = run_program_with_deadline(&p, HookEvent::Stop, &json!({}), &mut s, Some(deadline));
+        let r = run_program_with_deadline(
+            &p.compile(),
+            HookEvent::Stop,
+            &json!({}),
+            &mut s,
+            Some(deadline),
+        );
         assert!(r.timed_out);
         assert!(s.counters.is_empty());
         assert_eq!(r.violations.len(), 1); // one stable diagnostic, not one per step
+    }
+
+    /// A child that sleeps past the old implicit 15s default before
+    /// emitting a valid contract — the regression this timeout change
+    /// repairs.
+    fn sixteen_second_contract_argv() -> Vec<crate::model::ArgvItem> {
+        #[cfg(unix)]
+        {
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"sleep 16; printf '{"decision":"block","reason":"late"}'"#.into(),
+            ]
+        }
+        #[cfg(windows)]
+        {
+            vec![
+                "cmd".into(),
+                "/C".into(),
+                r#"ping -n 17 127.0.0.1 >NUL & echo {"decision":"block","reason":"late"}"#.into(),
+            ]
+        }
+    }
+
+    /// A child declaring no `timeout_ms` and no invocation deadline is
+    /// bound by nothing: a legitimate run longer than the engine's former
+    /// implicit default completes and its contract merges.
+    #[test]
+    fn an_unbounded_child_waits_for_completion_past_the_old_implicit_cutoff() {
+        let p = prog(vec![Step::Run {
+            argv: sixteen_second_contract_argv(),
+            timeout_ms: None,
+            capture: None,
+        }]);
+        let mut s = State::default();
+        let started = Instant::now();
+        let r = run_program(&p.compile(), HookEvent::Stop, &json!({}), &mut s);
+        assert!(
+            started.elapsed() >= Duration::from_secs(15),
+            "the child was cut off early: {:?}",
+            started.elapsed()
+        );
+        assert!(!r.timed_out);
+        assert_eq!(
+            r.decision,
+            Decision::Block,
+            "violations: {:?}",
+            r.violations
+        );
+        assert_eq!(r.reasons, ["late"]);
+    }
+
+    /// Valid-looking stdout from a child that then fails is not a contract:
+    /// no decision merges, no capture is stored, the failure is diagnosed.
+    #[test]
+    fn a_failed_childs_output_is_never_a_contract_or_a_capture() {
+        #[cfg(unix)]
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"printf '{"decision":"block","reason":"forged"}'; exit 3"#.into(),
+        ];
+        #[cfg(windows)]
+        let argv = {
+            let script =
+                std::env::temp_dir().join(format!("ahe-forged-{}.cmd", std::process::id()));
+            std::fs::write(
+                &script,
+                "@echo off\r\necho {\"decision\":\"block\",\"reason\":\"forged\"}\r\nexit /b 3\r\n",
+            )
+            .unwrap();
+            vec![
+                "cmd".into(),
+                "/c".into(),
+                script.to_string_lossy().into_owned(),
+            ]
+        };
+        let p = prog(vec![Step::Run {
+            argv,
+            timeout_ms: Some(5_000),
+            capture: Some("data".into()),
+        }]);
+        let mut s = State::default();
+        let r = run_program(&p.compile(), HookEvent::Stop, &json!({}), &mut s);
+        assert_eq!(r.decision, Decision::None); // failed child → ∅, never a verdict
+        assert!(!s.checkpoints.contains_key("data"));
+        assert!(
+            r.violations.iter().any(|v| v.contains("exited with")),
+            "violations: {:?}",
+            r.violations
+        );
+    }
+
+    /// A timed-out `run` child carries its process group down with it — a
+    /// detached descendant cannot outlive the kill and keep holding pipes
+    /// or burning the user's CPU.
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_child_takes_its_process_group_down() {
+        let marker = std::env::temp_dir().join(format!("ahe-pgrp-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let argv: Vec<crate::model::ArgvItem> = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("sleep 60 & echo $! > {}; wait", marker.display()).into(),
+        ];
+        let p = prog(vec![Step::Run {
+            argv,
+            timeout_ms: Some(300),
+            capture: None,
+        }]);
+        let mut s = State::default();
+        let r = run_program(&p.compile(), HookEvent::Stop, &json!({}), &mut s);
+        assert!(!r.violations.is_empty());
+        let pid = std::fs::read_to_string(&marker).expect("descendant pid");
+        // kill(pid, 0) probes existence without signalling: the descendant
+        // must be gone, not just unreachable through the dead child's pipe.
+        let alive = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("kill -0 {} 2>/dev/null", pid.trim())])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        let _ = std::fs::remove_file(&marker);
+        assert!(!alive, "descendant {pid} outlived the timed-out child");
+    }
+
+    /// Checker and evaluator read from one compiled table: a bad pattern
+    /// surfaces the static `BadRegex` and the runtime violation — neither
+    /// path recompiles, and the diagnostics cannot disagree.
+    #[test]
+    fn the_checker_and_evaluator_share_one_compile_and_its_diagnostics() {
+        let expr = Expr::Matches {
+            re: "(".into(),
+            on: Box::new(Expr::Lit { v: json!("x") }),
+        };
+        let p = Program {
+            name: "t".into(),
+            handlers: vec![crate::model::Handler {
+                on: HookEvent::PreToolUse,
+                matcher: Some("(".into()),
+                steps: vec![Step::Inject {
+                    text: crate::model::Text::Expr(expr.clone()),
+                }],
+            }],
+        };
+        let compiled = p.compile();
+        let errors = crate::check::check_program(&compiled);
+        assert!(
+            errors
+                .iter()
+                .any(|e| format!("{e}").contains("invalid regex")),
+            "check errors: {errors:?}"
+        );
+        let mut s = State::default();
+        let r = run_program(
+            &compiled,
+            HookEvent::PreToolUse,
+            &json!({"tool_name":"x"}),
+            &mut s,
+        );
+        assert!(
+            r.violations
+                .iter()
+                .any(|v| v.contains("matcher: invalid regex")),
+            "violations: {:?}",
+            r.violations
+        );
+    }
+
+    /// Borrowed-key dedup counts each structural value once: serde_json's
+    /// structural equality keeps `1` and `1.0` distinct (they may share a
+    /// hash bucket — equality stays authoritative), repeated objects and
+    /// arrays collapse, and an empty or absent list still answers zero.
+    #[test]
+    fn list_ops_dedup_by_borrowed_structural_keys() {
+        let mut s = State::default();
+        s.lists.insert(
+            "seen".into(),
+            vec![
+                json!({"a": 1}),
+                json!({"a": 1}),
+                json!(1),
+                json!(1.0),
+                json!("x"),
+                json!(null),
+                json!([1, 2]),
+                json!([1, 2]),
+                json!(true),
+            ],
+        );
+        s.lists.insert("empty".into(), vec![]);
+        let mut v = Vec::new();
+        let p = prog(vec![]);
+        let cx = p.compile();
+        for (key, unique, max) in [("seen", 7, 2), ("empty", 0, 0), ("absent", 0, 0)] {
+            let uniq = eval(
+                &Expr::ListUnique { key: key.into() },
+                &json!({}),
+                &s,
+                &cx.patterns,
+                &mut v,
+            );
+            assert_eq!(uniq, json!(unique), "ListUnique {key}");
+            let top = eval(
+                &Expr::ListCountMax { key: key.into() },
+                &json!({}),
+                &s,
+                &cx.patterns,
+                &mut v,
+            );
+            assert_eq!(top, json!(max), "ListCountMax {key}");
+        }
     }
 }

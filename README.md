@@ -100,8 +100,8 @@ cargo install ahe
 
 ```
 ahe run --program program.json --harness devin --event post_tool_use \
-    --state-dir ~/.local/state/ahe [--timeout-ms 5000] [--verdict verdict.json] \
-    [--scopes scopes.json] < payload.json
+    --state-dir ~/.local/state/ahe [--session ID] [--timeout-ms 5000] \
+    [--verdict verdict.json] [--scopes scopes.json] [--fail-closed] < payload.json
 ```
 
 `--scopes` mounts caller-declared scope rules (`{"rules": [...]}` — tool /
@@ -111,7 +111,12 @@ degradation) whose rulings join the program's response before emission.
 `--timeout-ms` bounds the step fold (checked between steps and handlers),
 caps every `run` child by the remaining budget, and bounds the child's stdout
 drain so an inherited pipe held by a background descendant cannot extend the
-invocation. Timeout is a fail-open safety bound.
+invocation. Timeout is a fail-open safety bound; without it a `run` step's
+own declared `timeout_ms` governs, and a step declaring none runs to
+completion. `--session` pins a trusted session id for the state file;
+`--fail-closed` emits the harness's denial whenever the guard cannot finish
+(unreadable or invalid program, timeout, emission refusal) instead of a
+pass-through `{}`.
 `--verdict` writes the structured conclusion A4AA reads:
 
 ```json

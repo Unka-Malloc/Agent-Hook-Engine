@@ -21,9 +21,13 @@
 //!   uninstall is a no-op.
 
 use super::apply::{
-    apply_plan, parse_document, read_existing, with_trailing_newline, write_atomic,
+    apply_plan_prepared, confined_path, parse_document, prepare_targets, read_confined,
+    remove_confined, render_document, with_trailing_newline, write_confined, PreparedTarget,
 };
-use super::{adapt, harnesses, Artifact, HookDecl, InstallationPlan, SupportEntry, WriteMode};
+use super::{
+    adapt, harnesses, scope_relative, Artifact, HookDecl, HookSurface, InstallationPlan,
+    SupportEntry, WriteMode, LEDGER_DIR, PENDING_DIR,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -32,8 +36,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Installed-bundle records live under `<home>/.ahe/bundles/<name>.json`.
-const LEDGER_DIR: &str = ".ahe/bundles";
 const LEDGER_SCHEMA: &str = "ahe.bundle.v1";
 
 // ------------------------------ manifest ----------------------------------
@@ -208,12 +210,22 @@ impl fmt::Display for BundleConflict {
 /// the current files and every installed bundle's ledger, without writing.
 pub fn bundle_conflicts(root: &Path, bundle: &Bundle) -> Result<Vec<BundleConflict>, Vec<String>> {
     let plan = bundle.plan()?;
-    Ok(conflicts_for(root, bundle, &plan))
+    let ledgers = load_ledgers(root);
+    let states = prepare_targets(root, &plan);
+    Ok(conflicts_for(root, bundle, &plan, &ledgers, &states))
 }
 
-fn conflicts_for(root: &Path, bundle: &Bundle, plan: &InstallationPlan) -> Vec<BundleConflict> {
+/// The conflict pass [`install_bundle`] and [`bundle_conflicts`] share —
+/// it draws on one ledger index and one read-and-parse pass over the
+/// targets instead of re-reading every host document it inspects.
+fn conflicts_for(
+    root: &Path,
+    bundle: &Bundle,
+    plan: &InstallationPlan,
+    ledgers: &[Ledger],
+    states: &[PreparedTarget],
+) -> Vec<BundleConflict> {
     let mut conflicts = Vec::new();
-    let ledgers = load_ledgers(root);
     if let Some(own) = ledgers.iter().find(|ledger| ledger.name == bundle.name) {
         if own.fingerprint() != fingerprint(plan) {
             conflicts.push(BundleConflict::AlreadyInstalled {
@@ -221,7 +233,7 @@ fn conflicts_for(root: &Path, bundle: &Bundle, plan: &InstallationPlan) -> Vec<B
             });
         }
     }
-    for artifact in &plan.artifacts {
+    for (index, artifact) in plan.artifacts.iter().enumerate() {
         let path = root.join(&artifact.path);
         let mut claimed = false;
         for ledger in ledgers.iter().filter(|ledger| ledger.name != bundle.name) {
@@ -248,29 +260,28 @@ fn conflicts_for(root: &Path, bundle: &Bundle, plan: &InstallationPlan) -> Vec<B
                 }),
             }
         }
-        match &artifact.mode {
-            WriteMode::Create => match read_existing(&path) {
-                Ok(Some(text)) if text != with_trailing_newline(&artifact.content) && !claimed => {
-                    conflicts.push(BundleConflict::ForeignFile { path });
+        let state = states.get(index);
+        let read = state.map(|state| &state.read);
+        match (&artifact.mode, read) {
+            (WriteMode::Create, Some(Ok(Some(text))))
+                if *text != with_trailing_newline(&artifact.content) && !claimed =>
+            {
+                conflicts.push(BundleConflict::ForeignFile { path });
+            }
+            (WriteMode::Create, Some(Ok(_))) | (WriteMode::JsonMerge { .. }, Some(Ok(None))) => {}
+            (WriteMode::JsonMerge { .. }, Some(Ok(Some(_)))) => {
+                if state.and_then(|state| state.doc.as_ref()).is_none() {
+                    conflicts.push(BundleConflict::UnreadableHostDocument {
+                        path,
+                        message: "document is not parseable JSON(C)".to_owned(),
+                    });
                 }
-                Ok(_) => {}
-                Err(source) => conflicts.push(BundleConflict::UnreadableHostDocument {
-                    path,
-                    message: source.to_string(),
-                }),
-            },
-            WriteMode::JsonMerge { .. } => match read_existing(&path) {
-                Ok(Some(text)) => {
-                    if let Err(message) = parse_document(&text) {
-                        conflicts.push(BundleConflict::UnreadableHostDocument { path, message });
-                    }
-                }
-                Ok(None) => {}
-                Err(source) => conflicts.push(BundleConflict::UnreadableHostDocument {
-                    path,
-                    message: source.to_string(),
-                }),
-            },
+            }
+            (_, Some(Err(source))) => conflicts.push(BundleConflict::UnreadableHostDocument {
+                path,
+                message: source.to_string(),
+            }),
+            (_, None) => {}
         }
     }
     conflicts
@@ -313,6 +324,14 @@ struct LedgerArtifact {
     /// The host bytes before this bundle installed, `None` when absent.
     #[serde(default)]
     original: Option<String>,
+    /// The entries the merge actually contributed — the fragment minus
+    /// entries the host document already carried at install time. Entries
+    /// a host supplied itself stay host-owned: uninstall removes this,
+    /// never a matching entry that predates the install. `None` for whole
+    /// files and for ledgers written before the field existed, where the
+    /// fragment itself is the contribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contributions: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -361,23 +380,144 @@ fn fingerprint(plan: &InstallationPlan) -> Vec<(String, WriteMode, String)> {
     fingerprint
 }
 
-fn ledger_path(root: &Path, name: &str) -> PathBuf {
-    root.join(LEDGER_DIR).join(format!("{name}.json"))
+impl Ledger {
+    /// Whether this record can plausibly be `name`'s own ledger: the
+    /// identity inside the file matches the file name, and every recorded
+    /// artifact is a destination and write mode the install layer could
+    /// actually have produced. A ledger record is untrusted input —
+    /// uninstall verifies this before a single mutation so a modified or
+    /// substituted record cannot aim a restore, rewrite or delete at a
+    /// file the bundle system never touches.
+    fn verify(&self, name: &str) -> Result<(), String> {
+        if self.name != name {
+            return Err(format!(
+                "ledger claims bundle {:?}, not {name:?}",
+                self.name
+            ));
+        }
+        for artifact in &self.artifacts {
+            if !authorized_destination(Path::new(&artifact.path), &artifact.mode) {
+                return Err(format!(
+                    "ledger record {} ({:?}) is not a destination install can write",
+                    artifact.path, artifact.mode
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Every installed bundle's ledger — records that fail to load are not
-/// installed bundles this layer can reason about, so they claim nothing.
+/// Whether `relative` with `mode` is a destination an install can
+/// legitimately write: an exact (file, mode) match against the harness
+/// catalog's stores, a whole-file Create inside a bundle-store directory
+/// or the engine's lifecycle-spec directory, or a caller-declared extra
+/// artifact outside the engine namespace — the same boundary the apply
+/// layer enforces on plans, re-applied to the untrusted record.
+fn authorized_destination(relative: &Path, mode: &WriteMode) -> bool {
+    let Some(raw) = relative.to_str() else {
+        return false;
+    };
+    if !scope_relative(raw) || relative.starts_with(LEDGER_DIR) || relative.starts_with(PENDING_DIR)
+    {
+        return false;
+    }
+    if relative.starts_with(super::ENGINE_NAMESPACE) {
+        return matches!(mode, WriteMode::Create)
+            && relative.starts_with(crate::lifecycle::SPEC_DIR);
+    }
+    for harness_name in harnesses::NAMES {
+        let Some(harness) = harnesses::named(harness_name) else {
+            continue;
+        };
+        match &harness.surface {
+            HookSurface::Claude { file, at, .. } if relative == Path::new(file) => {
+                return matches!(mode, WriteMode::JsonMerge { at: recorded } if recorded == at);
+            }
+            HookSurface::NamedBundle { file, .. } | HookSurface::Flat { file, .. }
+                if relative == Path::new(file) =>
+            {
+                return matches!(mode, WriteMode::JsonMerge { at } if at.is_empty());
+            }
+            HookSurface::Extension { file, .. } if relative == Path::new(file) => {
+                return matches!(mode, WriteMode::Create);
+            }
+            HookSurface::ClaudeBundle { dir, .. } | HookSurface::FlatBundle { dir, .. }
+                if relative.parent() == Some(Path::new(dir))
+                    && relative.extension().is_some_and(|ext| ext == "json") =>
+            {
+                return matches!(mode, WriteMode::Create);
+            }
+            _ => {}
+        }
+    }
+    // Caller-declared bundle extras: scope-relative paths outside the
+    // engine namespace — the manifest's own authority, still bounded by
+    // confinement and by the recorded-bytes checks at restore.
+    true
+}
+
+fn ledger_relative(name: &str) -> PathBuf {
+    Path::new(LEDGER_DIR).join(format!("{name}.json"))
+}
+
+/// The in-flight record for an install that has not committed — same
+/// ledger shape, parked under `.ahe/pending/` so it never reads as an
+/// installed bundle's committed ledger.
+fn pending_relative(name: &str) -> PathBuf {
+    Path::new(PENDING_DIR).join(format!("{name}.json"))
+}
+
+fn ledger_path(root: &Path, name: &str) -> PathBuf {
+    root.join(ledger_relative(name))
+}
+
+/// Every installed bundle's ledger, loaded once per operation so the
+/// conflict pass and the install that follows it share one index. Records
+/// that fail to load, carry a different schema, or name a bundle other
+/// than their file name claim nothing — a substituted ledger cannot
+/// speak for a bundle it is not filed under.
+/// The ledger directory and its entries are resolved under the same
+/// confinement as artifact writes: a symlinked `.ahe` component or ledger
+/// file claims nothing.
 fn load_ledgers(root: &Path) -> Vec<Ledger> {
-    let Ok(entries) = fs::read_dir(root.join(LEDGER_DIR)) else {
+    let Ok(entries) = confined_path(root, Path::new(LEDGER_DIR)).and_then(fs::read_dir) else {
         return Vec::new();
     };
     entries
         .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| !kind.is_symlink()))
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
-        .filter_map(|text| serde_json::from_str::<Ledger>(&text).ok())
-        .filter(|ledger| ledger.schema == LEDGER_SCHEMA)
+        .filter_map(|entry| {
+            let name = entry.path().file_stem()?.to_str()?.to_owned();
+            parse_ledger(&fs::read_to_string(entry.path()).ok()?, &name).ok()
+        })
         .collect()
+}
+
+/// Parse and identity-check a ledger record — the file's own `name` must
+/// be the bundle it is filed under.
+fn parse_ledger(text: &str, name: &str) -> Result<Ledger, String> {
+    let ledger: Ledger = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    if ledger.schema != LEDGER_SCHEMA {
+        return Err(format!("unrecognized ledger schema {:?}", ledger.schema));
+    }
+    ledger.verify(name)?;
+    Ok(ledger)
+}
+
+/// A pending record left by an install that never committed — the crash
+/// baseline a retry resumes from and an uninstall can still undo.
+fn load_pending(root: &Path, name: &str) -> io::Result<Option<Ledger>> {
+    let relative = pending_relative(name);
+    let Some(text) = read_confined(root, &relative)? else {
+        return Ok(None);
+    };
+    parse_ledger(&text, name).map(Some).map_err(|message| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("pending bundle record {}: {message}", relative.display()),
+        )
+    })
 }
 
 // ------------------------------- install ----------------------------------
@@ -467,38 +607,99 @@ impl std::error::Error for InstallError {
 
 /// Validate, conflict-check and install `bundle` under `root`.
 ///
-/// A fresh install captures every artifact's pre-install bytes, applies
-/// the plan transactionally and records the ledger. Reinstalling the
-/// identical plan is byte-idempotent and keeps the first ledger — its
-/// recorded originals are the pre-first-install state uninstall needs.
+/// A fresh install captures every artifact's pre-install bytes into a
+/// pending record *before* the first host file changes — an interrupted
+/// install leaves a crash baseline the retry reuses instead of accepting
+/// partially-applied files as originals — then applies the plan
+/// transactionally and commits the ledger. Reinstalling the identical
+/// plan is byte-idempotent and keeps the first ledger — its recorded
+/// originals are the pre-first-install state uninstall needs.
 pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, InstallError> {
     let plan = bundle.plan().map_err(InstallError::Invalid)?;
-    let conflicts = conflicts_for(root, bundle, &plan);
+    let ledgers = load_ledgers(root);
+    let states = prepare_targets(root, &plan);
+    let mut conflicts = conflicts_for(root, bundle, &plan, &ledgers, &states);
+
+    // A pending record survives an interrupted install. Same fingerprint
+    // means a retry of the same plan — its recorded originals are the
+    // rollback baseline. A different pending plan under this name is the
+    // same "installed with different content" conflict a committed
+    // ledger is.
+    let pending = load_pending(root, &bundle.name).map_err(|source| InstallError::Read {
+        path: root.join(pending_relative(&bundle.name)),
+        source,
+    })?;
+    let fingerprint = fingerprint(&plan);
+    let resume = match &pending {
+        Some(pending) if pending.fingerprint() == fingerprint => true,
+        Some(_) => {
+            conflicts.push(BundleConflict::AlreadyInstalled {
+                name: bundle.name.clone(),
+            });
+            false
+        }
+        None => false,
+    };
     if !conflicts.is_empty() {
         return Err(InstallError::Conflicts(conflicts));
     }
+
     let ledger_file = ledger_path(root, &bundle.name);
-    let reinstalled = load_ledgers(root)
-        .iter()
-        .any(|ledger| ledger.name == bundle.name && ledger.fingerprint() == fingerprint(&plan));
+    let pending_file = root.join(pending_relative(&bundle.name));
+    let committed = ledgers.iter().find(|ledger| ledger.name == bundle.name);
+    let reinstalled = committed.is_some_and(|ledger| ledger.fingerprint() == fingerprint);
 
-    let mut artifacts = Vec::with_capacity(plan.artifacts.len());
-    for artifact in &plan.artifacts {
-        let path = root.join(&artifact.path);
-        let original = read_existing(&path).map_err(|source| InstallError::Read {
-            path: path.clone(),
-            source,
+    let ledger = if let Some(pending) = pending.filter(|_| resume) {
+        pending
+    } else if reinstalled {
+        // The committed ledger holds the pre-first-install originals —
+        // nothing new to record.
+        committed.expect("checked").clone()
+    } else {
+        let mut artifacts = Vec::with_capacity(plan.artifacts.len());
+        for (index, artifact) in plan.artifacts.iter().enumerate() {
+            let state = &states[index];
+            let original = match &state.read {
+                Ok(original) => original.clone(),
+                Err(source) => {
+                    return Err(InstallError::Read {
+                        path: root.join(&artifact.path),
+                        source: io::Error::new(source.kind(), source.to_string()),
+                    })
+                }
+            };
+            artifacts.push(LedgerArtifact {
+                path: artifact.path.to_string_lossy().into_owned(),
+                mode: artifact.mode.clone(),
+                fragment: artifact.content.clone(),
+                original: original.clone(),
+                contributions: contributions(artifact, original.as_deref(), state.doc.as_ref()),
+            });
+        }
+        let ledger = Ledger {
+            schema: LEDGER_SCHEMA.to_owned(),
+            name: bundle.name.clone(),
+            artifacts,
+        };
+        // Park the record before the first host file changes — the crash
+        // window keeps a rollback baseline instead of trusting
+        // already-rewritten files as "originals" on retry.
+        let text = ledger_text(&ledger);
+        write_confined(root, &pending_relative(&bundle.name), &text).map_err(|source| {
+            InstallError::Ledger {
+                path: pending_file.clone(),
+                source,
+                unrestored: Vec::new(),
+            }
         })?;
-        artifacts.push(LedgerArtifact {
-            path: artifact.path.to_string_lossy().into_owned(),
-            mode: artifact.mode.clone(),
-            fragment: artifact.content.clone(),
-            original,
-        });
-    }
+        ledger
+    };
 
-    let apply = apply_plan(root, &plan).map_err(InstallError::Apply)?;
+    let apply = apply_plan_prepared(root, &plan, &states).map_err(InstallError::Apply)?;
     if reinstalled {
+        // A stray pending record means a previous commit crashed after
+        // writing the ledger — clean it up and report idempotent success.
+        let _ = remove_confined(root, &pending_relative(&bundle.name));
         return Ok(InstallReport {
             name: bundle.name.clone(),
             reinstalled: true,
@@ -508,28 +709,25 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         });
     }
 
-    let ledger = Ledger {
-        schema: LEDGER_SCHEMA.to_owned(),
-        name: bundle.name.clone(),
-        artifacts,
-    };
-    let text = serde_json::to_string_pretty(&ledger).unwrap_or_else(|_| "{}".to_owned()) + "\n";
-    if let Err(source) = write_atomic(&ledger_file, &text) {
+    if let Err(source) = write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&ledger))
+    {
         // The plan applied but cannot be uninstalled — put the captured
-        // originals back rather than leave residue without a record.
+        // originals back rather than leave residue without a record. The
+        // pending record stays: it is the crash baseline a retry needs.
         let mut unrestored = Vec::new();
         for artifact in ledger.artifacts.iter().rev() {
-            let path = root.join(&artifact.path);
+            let relative = Path::new(&artifact.path);
+            let display = root.join(relative);
             let outcome = match artifact.original.as_deref() {
-                Some(original) => write_atomic(&path, original),
-                None => match fs::remove_file(&path) {
+                Some(original) => write_confined(root, relative, original),
+                None => match remove_confined(root, relative) {
                     Ok(()) => Ok(()),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                     Err(error) => Err(error),
                 },
             };
             if let Err(error) = outcome {
-                unrestored.push(format!("{}: {error}", path.display()));
+                unrestored.push(format!("{}: {error}", display.display()));
             }
         }
         return Err(InstallError::Ledger {
@@ -538,6 +736,11 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             unrestored,
         });
     }
+    // Committed — the pending record's job is done.
+    let _ = remove_confined(root, &pending_relative(&bundle.name));
+    if let Ok(pending_dir) = confined_path(root, Path::new(PENDING_DIR)) {
+        let _ = fs::remove_dir(&pending_dir);
+    }
     Ok(InstallReport {
         name: bundle.name.clone(),
         reinstalled: false,
@@ -545,6 +748,70 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         plan,
         ledger: ledger_file,
     })
+}
+
+fn ledger_text(ledger: &Ledger) -> String {
+    serde_json::to_string_pretty(ledger).unwrap_or_else(|_| "{}".to_owned()) + "\n"
+}
+
+/// The entries a merge artifact actually contributes — the fragment minus
+/// whatever the pre-install document already carried under `at` — so
+/// uninstall removes the bundle's additions, not matching entries the
+/// host supplied itself. `None` for whole-file artifacts (the file's own
+/// bytes decide drift at restore) and when the contribution cannot be
+/// computed, in which case the fragment stands in.
+fn contributions(
+    artifact: &Artifact,
+    original: Option<&str>,
+    original_doc: Option<&Value>,
+) -> Option<Value> {
+    let WriteMode::JsonMerge { at } = &artifact.mode else {
+        return None;
+    };
+    let fragment: Value = serde_json::from_str(&artifact.content).ok()?;
+    let parsed = original.and_then(|text| parse_document(text).ok());
+    let original = original_doc.or(parsed.as_ref());
+    let subtree = original.and_then(|doc| lookup_at(doc, at));
+    // An empty object records "the merge contributed nothing" — distinct
+    // from a missing field, which leaves legacy ledgers on the fragment
+    // fallback.
+    Some(contribution(&fragment, subtree).unwrap_or_else(|| Value::Object(Map::new())))
+}
+
+/// Navigate `at`'s dotted segments inside `doc` — the subtree a merge
+/// targets, or `None` when the document lacks it.
+fn lookup_at<'v>(doc: &'v Value, at: &str) -> Option<&'v Value> {
+    let mut node = doc;
+    for segment in at.split('.').filter(|segment| !segment.is_empty()) {
+        node = node.as_object()?.get(segment)?;
+    }
+    Some(node)
+}
+
+/// What of `fragment` the merge added on top of `original` — `None` when
+/// the fragment added nothing the document did not already carry.
+fn contribution(fragment: &Value, original: Option<&Value>) -> Option<Value> {
+    match (fragment, original) {
+        (Value::Object(fragment_map), Some(Value::Object(original_map))) => {
+            let added: Map<String, Value> = fragment_map
+                .iter()
+                .filter_map(|(key, value)| {
+                    contribution(value, original_map.get(key)).map(|c| (key.clone(), c))
+                })
+                .collect();
+            (!added.is_empty()).then_some(Value::Object(added))
+        }
+        (Value::Array(fragment_items), Some(Value::Array(original_items))) => {
+            let added: Vec<Value> = fragment_items
+                .iter()
+                .filter(|item| !original_items.contains(item))
+                .cloned()
+                .collect();
+            (!added.is_empty()).then_some(Value::Array(added))
+        }
+        (_, Some(original)) if fragment == original => None,
+        _ => Some(fragment.clone()),
+    }
 }
 
 // ------------------------------- uninstall ---------------------------------
@@ -561,6 +828,10 @@ pub struct UninstallReport {
     pub rewritten: Vec<PathBuf>,
     /// Files already carrying none of the bundle's content.
     pub unchanged: Vec<PathBuf>,
+    /// Owner-scoped files foreign content replaced after the install —
+    /// preserved in place because the bundle's contribution could not be
+    /// confirmed, and listed so the host can finish the job by hand.
+    pub conflicts: Vec<PathBuf>,
     /// Whether the bundle ledger itself was removed.
     pub ledger_removed: bool,
 }
@@ -574,6 +845,11 @@ pub enum UninstallError {
     LedgerRead { path: PathBuf, source: io::Error },
     /// A ledger exists but is not a recognized bundle record.
     LedgerParse { path: PathBuf, message: String },
+    /// The record is parseable but is not this bundle's ledger — wrong
+    /// identity, or destinations and write modes no install produces.
+    /// Nothing is mutated: a substituted or modified ledger cannot aim
+    /// a restore, rewrite or delete at files outside the bundle system.
+    UntrustedLedger { path: PathBuf, message: String },
     /// At least one artifact could not be restored; the ledger is kept so
     /// a retry can finish the job. Already-restored files are unaffected.
     Restore { failures: Vec<String> },
@@ -595,6 +871,9 @@ impl fmt::Display for UninstallError {
                     path.display()
                 )
             }
+            UninstallError::UntrustedLedger { path, message } => {
+                write!(f, "untrusted bundle ledger {}: {message}", path.display())
+            }
             UninstallError::Restore { failures } => {
                 write!(f, "uninstall restore failed: {}", failures.join("; "))
             }
@@ -613,10 +892,20 @@ impl std::error::Error for UninstallError {
 
 /// Remove `name`'s contributions under `root`. Idempotent: a bundle that
 /// is not installed uninstalls to an empty report. Files the bundle
-/// created are removed; host documents lose exactly the bundle's entries —
-/// originals are restored byte-for-byte when nothing else changed, and
-/// foreign post-install edits are preserved otherwise. The ledger is kept
-/// only when a restore fails, so a retry can finish.
+/// created are removed only while they still carry the installed bytes;
+/// a file foreign content replaced is preserved and reported as a
+/// conflict. Host documents lose exactly the bundle's recorded
+/// contributions — originals are restored byte-for-byte when nothing
+/// else changed, and foreign post-install edits are preserved otherwise.
+/// A pending record left by an interrupted install uninstalls the same
+/// way. The ledger is kept only when a restore fails, so a retry can
+/// finish.
+///
+/// The ledger itself is untrusted input: its recorded name must match
+/// the file it was loaded from and every recorded destination must be
+/// one the install layer can legitimately write — verified before any
+/// mutation, so a substituted or modified record cannot aim a restore,
+/// rewrite or delete outside the bundle's own stores.
 pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, UninstallError> {
     if !valid_name(name) {
         return Err(UninstallError::InvalidName {
@@ -624,34 +913,59 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
         });
     }
     let ledger_file = ledger_path(root, name);
-    let Some(text) = read_existing(&ledger_file).map_err(|source| UninstallError::LedgerRead {
-        path: ledger_file.clone(),
-        source,
-    })?
-    else {
-        return Ok(UninstallReport::default());
+    let pending_file = root.join(pending_relative(name));
+    // A committed ledger, or the pending record an interrupted install
+    // left — either records enough to undo what was written.
+    let (record_relative, record_file, text) = {
+        match read_confined(root, &ledger_relative(name)).map_err(|source| {
+            UninstallError::LedgerRead {
+                path: ledger_file.clone(),
+                source,
+            }
+        })? {
+            Some(text) => (ledger_relative(name), ledger_file.clone(), text),
+            None => {
+                match read_confined(root, &pending_relative(name)).map_err(|source| {
+                    UninstallError::LedgerRead {
+                        path: pending_file.clone(),
+                        source,
+                    }
+                })? {
+                    Some(text) => (pending_relative(name), pending_file.clone(), text),
+                    None => return Ok(UninstallReport::default()),
+                }
+            }
+        }
     };
     let ledger: Ledger =
         serde_json::from_str(&text).map_err(|error| UninstallError::LedgerParse {
-            path: ledger_file.clone(),
+            path: record_file.clone(),
             message: error.to_string(),
         })?;
     if ledger.schema != LEDGER_SCHEMA {
         return Err(UninstallError::LedgerParse {
-            path: ledger_file,
+            path: record_file,
             message: format!("unrecognized ledger schema {:?}", ledger.schema),
         });
     }
+    ledger
+        .verify(name)
+        .map_err(|message| UninstallError::UntrustedLedger {
+            path: record_file.clone(),
+            message,
+        })?;
 
     let mut report = UninstallReport::default();
     let mut failures = Vec::new();
     for artifact in ledger.artifacts.iter().rev() {
-        let path = root.join(&artifact.path);
-        match restore_artifact(&path, artifact) {
+        let relative = Path::new(&artifact.path);
+        let path = root.join(relative);
+        match restore_artifact(root, relative, artifact) {
             Ok(Outcome::Restored) => report.restored.push(path),
             Ok(Outcome::Removed) => report.removed.push(path),
             Ok(Outcome::Rewritten) => report.rewritten.push(path),
             Ok(Outcome::Unchanged) => report.unchanged.push(path),
+            Ok(Outcome::Conflict) => report.conflicts.push(path),
             Err(message) => failures.push(format!("{}: {message}", path.display())),
         }
     }
@@ -659,23 +973,30 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
         return Err(UninstallError::Restore { failures });
     }
 
-    match fs::remove_file(&ledger_file) {
+    match remove_confined(root, &record_relative) {
         Ok(()) => report.ledger_removed = true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(source) => {
             return Err(UninstallError::Restore {
                 failures: vec![format!(
                     "cannot remove ledger {}: {source}",
-                    ledger_file.display()
+                    record_file.display()
                 )],
             });
         }
     }
+    // A crash between commit and pending removal can leave both — clean up.
+    let _ = remove_confined(root, &pending_relative(name));
     // Leave no empty state directories behind — `remove_dir` succeeds only
     // when the directory is already empty.
-    let bundles_dir = root.join(LEDGER_DIR);
-    if fs::remove_dir(&bundles_dir).is_ok() {
-        let _ = fs::remove_dir(root.join(".ahe"));
+    if let Ok(bundles_dir) = confined_path(root, Path::new(LEDGER_DIR)) {
+        let _ = fs::remove_dir(&bundles_dir);
+    }
+    if let Ok(pending_dir) = confined_path(root, Path::new(PENDING_DIR)) {
+        let _ = fs::remove_dir(&pending_dir);
+    }
+    if let Ok(state_dir) = confined_path(root, Path::new(super::ENGINE_NAMESPACE)) {
+        let _ = fs::remove_dir(&state_dir);
     }
     Ok(report)
 }
@@ -685,21 +1006,39 @@ enum Outcome {
     Removed,
     Rewritten,
     Unchanged,
+    /// Foreign content replaced the installed bytes — the file stays and
+    /// is reported rather than overwritten or deleted blindly.
+    Conflict,
 }
 
-fn restore_artifact(path: &Path, artifact: &LedgerArtifact) -> Result<Outcome, String> {
-    let current = read_existing(path).map_err(|error| format!("cannot read: {error}"))?;
+fn restore_artifact(
+    root: &Path,
+    relative: &Path,
+    artifact: &LedgerArtifact,
+) -> Result<Outcome, String> {
+    let current = read_confined(root, relative).map_err(|error| format!("cannot read: {error}"))?;
     match &artifact.mode {
-        WriteMode::Create => match (current, artifact.original.as_deref()) {
-            (None, _) => Ok(Outcome::Unchanged),
-            (Some(current), Some(original)) if current == original => Ok(Outcome::Unchanged),
-            (Some(_), Some(original)) => write_atomic(path, original)
-                .map(|()| Outcome::Restored)
-                .map_err(|error| error.to_string()),
-            (Some(_), None) => fs::remove_file(path)
-                .map(|()| Outcome::Removed)
-                .map_err(|error| error.to_string()),
-        },
+        WriteMode::Create => {
+            let applied = with_trailing_newline(&artifact.fragment);
+            match (current, artifact.original.as_deref()) {
+                (None, _) => Ok(Outcome::Unchanged),
+                // Still exactly what install wrote — safe to revert.
+                (Some(current), _) if current == applied => match artifact.original.as_deref() {
+                    Some(original) => write_confined(root, relative, original)
+                        .map(|()| Outcome::Restored)
+                        .map_err(|error| error.to_string()),
+                    None => remove_confined(root, relative)
+                        .map(|()| Outcome::Removed)
+                        .map_err(|error| error.to_string()),
+                },
+                // Back at the pre-install bytes already.
+                (Some(current), Some(original)) if current == original => Ok(Outcome::Unchanged),
+                // Neither the installed bytes nor the original — foreign
+                // content. Replacing or deleting it would destroy data
+                // the bundle system never wrote; keep it and report.
+                (Some(_), _) => Ok(Outcome::Conflict),
+            }
+        }
         WriteMode::JsonMerge { at } => {
             let Some(current_text) = current else {
                 // The whole document is already gone — foreign cleanup;
@@ -708,15 +1047,22 @@ fn restore_artifact(path: &Path, artifact: &LedgerArtifact) -> Result<Outcome, S
             };
             let current_value = parse_document(&current_text)
                 .map_err(|message| format!("cannot parse document: {message}"))?;
-            let fragment: Value = serde_json::from_str(&artifact.fragment)
-                .map_err(|error| format!("recorded fragment is invalid: {error}"))?;
+            // What the install actually added — the recorded
+            // contributions, or the fragment itself for ledgers written
+            // before the field existed. Entries the host supplied stay.
+            let contributions: Value = match &artifact.contributions {
+                Some(contributions) => contributions.clone(),
+                None => serde_json::from_str(&artifact.fragment)
+                    .map_err(|error| format!("recorded fragment is invalid: {error}"))?,
+            };
             let original_value = artifact
                 .original
                 .as_deref()
                 .map(parse_document)
                 .transpose()
                 .map_err(|message| format!("recorded original is invalid: {message}"))?;
-            let restored = restore_document(&current_value, at, &fragment, original_value.as_ref());
+            let restored =
+                restore_document(&current_value, at, &contributions, original_value.as_ref());
             if restored == current_value {
                 return Ok(Outcome::Unchanged);
             }
@@ -724,7 +1070,7 @@ fn restore_artifact(path: &Path, artifact: &LedgerArtifact) -> Result<Outcome, S
                 (Some(original_text), Some(original_value)) if restored == *original_value => {
                     // Nothing foreign drifted — restore the host bytes
                     // exactly, comments and layout included.
-                    write_atomic(path, original_text)
+                    write_confined(root, relative, original_text)
                         .map(|()| Outcome::Restored)
                         .map_err(|error| error.to_string())
                 }
@@ -732,14 +1078,16 @@ fn restore_artifact(path: &Path, artifact: &LedgerArtifact) -> Result<Outcome, S
                     if artifact.original.is_none() && restored == Value::Object(Map::new()) {
                         // The bundle created this document and nothing
                         // foreign remains.
-                        return fs::remove_file(path)
+                        return remove_confined(root, relative)
                             .map(|()| Outcome::Removed)
                             .map_err(|error| error.to_string());
                     }
-                    let mut rendered = serde_json::to_string_pretty(&restored)
-                        .map_err(|error| error.to_string())?;
-                    rendered.push('\n');
-                    write_atomic(path, &rendered)
+                    // Foreign edits drifted — remove only the recorded
+                    // contributions from the *current* document's own
+                    // layout so comments and unrelated edits survive.
+                    let rendered = render_document(&current_text, &current_value, &restored)
+                        .map_err(|message| format!("cannot preserve document layout: {message}"))?;
+                    write_confined(root, relative, &rendered)
                         .map(|()| Outcome::Rewritten)
                         .map_err(|error| error.to_string())
                 }

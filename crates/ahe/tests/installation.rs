@@ -443,18 +443,31 @@ fn generated_observers_report_failures_to_the_host_log_without_vetoing() {
             .lines()
             .find(|line| line.contains("exit-7.sh"))
             .unwrap();
-        // A failing hook command is reported with the event, the command
-        // and the failure reason on the host's diagnostic channel — the
-        // observer never rethrows, never impersonates Enforce.
-        assert!(line.contains("catch (error)"), "{line}");
+        // The observer awaits the shared runner with its command, bound
+        // and event — a failed run is reported, never rethrown, never an
+        // impersonated Enforce.
         assert!(
-            line.contains("console.error('[a4aa] observer hook failed'"),
+            line.contains(&format!(
+                r#"a4aaObserve("exit-7.sh", null, '{native_event}')"#,
+            )),
             "{line}"
         );
-        assert!(line.contains(&format!("event: '{native_event}'")), "{line}");
-        assert!(line.contains(r#"command: "exit-7.sh""#), "{line}");
-        assert!(line.contains("reason: String(error)"), "{line}");
-        assert!(!artifact.content.contains("catch (_) {}"));
+        // The runner reports the event, command, reason and a bounded
+        // stderr excerpt on the host's diagnostic channel.
+        assert!(
+            artifact
+                .content
+                .contains("console.error('[a4aa] observer hook failed'"),
+            "{}",
+            artifact.content
+        );
+        assert!(
+            artifact
+                .content
+                .contains("{ event, command, reason, stderr }"),
+            "{}",
+            artifact.content
+        );
     }
 }
 
@@ -486,17 +499,23 @@ fn generated_observers_carry_the_declared_timeout_into_exec() {
         assert!(
             artifact
                 .content
-                .contains(r#"execSync("bounded.sh", { stdio: 'pipe', timeout: 30000 })"#),
+                .contains(r#"a4aaObserve("bounded.sh", 30000,"#),
             "{}",
             artifact.content
         );
-        // No declared bound: no timeout key — the declaration carries no
-        // limit, so the generated code imposes none (Node's unbounded
-        // default).
+        // No declared bound: `null` — the declaration carries no limit, so
+        // the generated code imposes none.
         assert!(
             artifact
                 .content
-                .contains(r#"execSync("unbounded.sh", { stdio: 'pipe' })"#),
+                .contains(r#"a4aaObserve("unbounded.sh", null,"#),
+            "{}",
+            artifact.content
+        );
+        // Async wait: stdout is discarded rather than buffered, so a
+        // verbose observer cannot be killed for output volume alone.
+        assert!(
+            artifact.content.contains("spawn(command"),
             "{}",
             artifact.content
         );
@@ -922,4 +941,90 @@ fn apply_plan_rejects_escaping_and_duplicate_targets() {
         "{error}"
     );
     assert!(!home.path().join(".claude/settings.json").exists());
+}
+
+#[test]
+fn apply_plan_refuses_the_engine_namespace_as_an_artifact_target() {
+    // Artifact targets are authorized against the harness's stores only —
+    // a plan that aims a fragment at the ledger namespace is refused, so a
+    // deserialized plan can never forge the record of its own install.
+    let home = TempHome::new("engine-ns");
+    let plan = plan_of(vec![Artifact {
+        path: PathBuf::from(".ahe/bundles/forged.json"),
+        content: "{}\n".to_owned(),
+        mode: WriteMode::Create,
+    }]);
+    let error = apply_plan(home.path(), &plan).expect_err("engine namespace must be refused");
+    assert!(matches!(error, ApplyError::Scope { .. }), "{error}");
+    assert!(!home.path().join(".ahe").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_plan_refuses_a_symlinked_parent_component() {
+    // `.claude` is a link outside the declared root: resolving the artifact
+    // path must refuse the crossing rather than writing the store file
+    // through it.
+    let home = TempHome::new("symlink-parent");
+    let outside = TempHome::new("symlink-outside");
+    std::os::unix::fs::symlink(outside.path(), home.path().join(".claude")).unwrap();
+
+    let plan = plan_of(vec![Artifact {
+        path: PathBuf::from(".claude/settings.json"),
+        content: "{\"hooks\":{}}\n".to_owned(),
+        mode: WriteMode::Create,
+    }]);
+    let error = apply_plan(home.path(), &plan).expect_err("symlinked parent must be refused");
+    assert!(matches!(error, ApplyError::Scope { .. }), "{error}");
+    assert!(!outside.path().join("settings.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_plan_refuses_a_symlinked_target_file() {
+    // A store path that is itself a link is not read or replaced through:
+    // the merge never sees outside bytes and the link is left alone.
+    let home = TempHome::new("symlink-target");
+    let outside = TempHome::new("symlink-target-out");
+    let foreign = outside.path().join("settings.json");
+    fs::write(&foreign, "{\"foreign\":true}\n").unwrap();
+    fs::create_dir_all(home.path().join(".claude")).unwrap();
+    std::os::unix::fs::symlink(&foreign, home.path().join(".claude/settings.json")).unwrap();
+
+    let plan = adapt(
+        &harnesses::CLAUDE.surface,
+        &[hook(HookEvent::Stop, "guard.sh")],
+    );
+    let error = apply_plan(home.path(), &plan).expect_err("symlinked target must be refused");
+    assert!(matches!(error, ApplyError::Scope { .. }), "{error}");
+    assert_eq!(
+        fs::read_to_string(&foreign).unwrap(),
+        "{\"foreign\":true}\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_plan_never_writes_through_a_planted_temp_symlink() {
+    // Temp names derive from the pid; planting a link at the first
+    // candidate must not let the write follow it out of the root — the
+    // exclusively-created temp just moves to the next name.
+    let home = TempHome::new("temp-symlink");
+    let outside = TempHome::new("temp-symlink-out");
+    let planted = outside.path().join("loot.json");
+    fs::write(&planted, "untouched").unwrap();
+    let tmp = home
+        .path()
+        .join(format!(".loot.json.ahe-tmp-{}-0", std::process::id()));
+    std::os::unix::fs::symlink(&planted, &tmp).unwrap();
+
+    let plan = plan_of(vec![Artifact {
+        path: PathBuf::from("loot.json"),
+        content: "{\"hooks\":{}}\n".to_owned(),
+        mode: WriteMode::Create,
+    }]);
+    apply_plan(home.path(), &plan).expect("planted temp link must not break the write");
+    assert_eq!(fs::read_to_string(&planted).unwrap(), "untouched");
+    assert!(tmp.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(home.read("loot.json"), "{\"hooks\":{}}\n");
 }

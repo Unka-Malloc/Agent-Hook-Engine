@@ -213,3 +213,208 @@ fn verdict_stdout_is_rejected_because_stdout_is_the_contract() {
     assert_eq!(code, 2, "stderr: {stderr}");
     assert!(stderr.contains("invalid --verdict"), "stderr: {stderr}");
 }
+
+#[test]
+fn fail_closed_delivers_a_denial_when_the_program_is_missing() {
+    // The documented veto posture: a guard that cannot even load its
+    // program must not hand the host a pass-through `{}` — it emits the
+    // host's own denial contract instead.
+    let dir = std::env::temp_dir().join(format!("ahe-it-fc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (code, stdout, stderr) = ahe(
+        &[
+            "run",
+            "--program",
+            dir.join("absent.json").to_str().unwrap(),
+            "--harness",
+            "devin",
+            "--event",
+            "stop",
+            "--state-dir",
+            dir.join("state").to_str().unwrap(),
+            "--fail-closed",
+        ],
+        r#"{"session_id":"s1"}"#,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let contract: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout is a contract");
+    assert_eq!(contract["decision"], "block", "stdout: {stdout}");
+    assert!(
+        stderr.contains("unreadable") || stderr.contains("violation"),
+        "stderr: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fail_closed_denies_a_program_that_fails_static_checks() {
+    // An invalid program cannot produce a trustworthy decision; in
+    // fail-closed mode the check report becomes a denial, not a degraded
+    // run.
+    let dir = std::env::temp_dir().join(format!("ahe-it-fcc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("program.json");
+    // A matcher on a non-tool event is a static check error.
+    std::fs::write(
+        &program,
+        r#"{"name":"t","handlers":[{"on":"stop","matcher":".*","steps":[{"op":"inject","text":"hi"}]}]}"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = ahe(
+        &[
+            "run",
+            "--program",
+            program.to_str().unwrap(),
+            "--harness",
+            "devin",
+            "--event",
+            "stop",
+            "--state-dir",
+            dir.join("state").to_str().unwrap(),
+            "--fail-closed",
+        ],
+        r#"{"session_id":"s1"}"#,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let contract: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout is a contract");
+    assert_eq!(contract["decision"], "block", "stdout: {stdout}");
+    assert!(stderr.contains("check:"), "stderr: {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn fail_closed_denies_a_timed_out_guard() {
+    // A guard that cannot finish inside the caller's budget must deny —
+    // the same invocation without --fail-closed fails open with `{}`.
+    let dir = std::env::temp_dir().join(format!("ahe-it-fct-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("program.json");
+    std::fs::write(
+        &program,
+        r#"{"name":"t","handlers":[{"on":"stop","steps":[{"op":"run","argv":["/bin/sh","-c","sleep 2; printf '{\"decision\":\"approve\"}'"],"timeout_ms":60000}]}]}"#,
+    )
+    .unwrap();
+    let state_dir = dir.join("state");
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "run",
+            "--program",
+            program.to_str().unwrap(),
+            "--harness",
+            "devin",
+            "--event",
+            "stop",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--timeout-ms",
+            "150",
+        ];
+        args.extend_from_slice(extra);
+        ahe(&args, r#"{"session_id":"s1"}"#)
+    };
+    let (code, stdout, _stderr) = run(&["--fail-closed"]);
+    assert_eq!(code, 0);
+    let contract: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout is a contract");
+    assert_eq!(contract["decision"], "block", "stdout: {stdout}");
+    let (code, stdout, _stderr) = run(&[]);
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "{}", "observational mode stays fail-open");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_id_encoding_never_collides_two_sessions() {
+    // `a/b` and `a%2Fb` are different sessions and must hold different
+    // checkpoint files — and neither may escape --state-dir.
+    let dir = std::env::temp_dir().join(format!("ahe-it-sess-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("program.json");
+    std::fs::write(
+        &program,
+        r#"{"name":"t","handlers":[{"on":"stop","steps":[{"op":"once","key":"k","then":[{"op":"inject","text":"hi"}]}]}]}"#,
+    )
+    .unwrap();
+    let state_dir = dir.join("state");
+    let run = |session: &str| {
+        ahe(
+            &[
+                "run",
+                "--program",
+                program.to_str().unwrap(),
+                "--harness",
+                "devin",
+                "--event",
+                "stop",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+            ],
+            &format!(r#"{{"session_id":"{session}"}}"#),
+        )
+    };
+    let (c1, _o1, e1) = run("a/b");
+    assert_eq!(c1, 0, "stderr: {e1}");
+    let (c2, _o2, e2) = run("a%2Fb");
+    assert_eq!(c2, 0, "stderr: {e2}");
+    let files: Vec<_> = std::fs::read_dir(&state_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".json"))
+        .collect();
+    assert_eq!(
+        files.len(),
+        2,
+        "distinct sessions must not collide: {files:?}"
+    );
+    // `a/b` must not have created anything outside the state dir.
+    assert!(!dir.join("a").exists(), "session escaped the state dir");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_only_events_do_not_rewrite_session_state() {
+    // Committing state is proportional to real change: a second identical
+    // event leaves the checkpoint file's bytes (and mtime) untouched.
+    let dir = std::env::temp_dir().join(format!("ahe-it-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("program.json");
+    std::fs::write(
+        &program,
+        r#"{"name":"t","handlers":[{"on":"stop","steps":[{"op":"once","key":"k","then":[{"op":"inject","text":"hi"}]}]}]}"#,
+    )
+    .unwrap();
+    let state_dir = dir.join("state");
+    let run = || {
+        ahe(
+            &[
+                "run",
+                "--program",
+                program.to_str().unwrap(),
+                "--harness",
+                "devin",
+                "--event",
+                "stop",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+            ],
+            r#"{"session_id":"s1"}"#,
+        )
+    };
+    let (c1, _o1, e1) = run();
+    assert_eq!(c1, 0, "stderr: {e1}");
+    let state_file = state_dir.join("s1.json");
+    let first = std::fs::metadata(&state_file).unwrap();
+    let (c2, _o2, e2) = run();
+    assert_eq!(c2, 0, "stderr: {e2}");
+    let second = std::fs::metadata(&state_file).unwrap();
+    assert_eq!(
+        first.modified().unwrap(),
+        second.modified().unwrap(),
+        "a read-only event rewrote the checkpoint file"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

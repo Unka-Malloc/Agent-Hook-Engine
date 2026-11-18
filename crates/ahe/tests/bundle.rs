@@ -552,3 +552,272 @@ fn lifo_uninstall_of_stacked_bundles_restores_bytes_exactly() {
     assert_eq!(home.read(".claude/settings.json"), original);
     assert!(!home.exists(".ahe"));
 }
+
+#[cfg(unix)]
+#[test]
+fn install_bundle_reports_a_symlinked_store_path_as_a_conflict() {
+    // A harness store path crossed by a symlink is not a writable target:
+    // conflict reporting sees it as an unreadable host document, nothing
+    // is written through the link, and install refuses on the conflict.
+    let home = TempHome::new("confined");
+    let outside = TempHome::new("confined-out");
+    std::os::unix::fs::symlink(outside.path(), home.path().join(".claude")).unwrap();
+
+    let bundle = bundle(
+        "confined-test",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "guard.sh")],
+    );
+    let error = install_bundle(home.path(), &bundle).expect_err("confined install must refuse");
+    assert!(matches!(error, InstallError::Conflicts(_)), "{error}");
+    assert!(!outside.path().join("settings.json").exists());
+}
+
+// ------------------------------ ledger trust -------------------------------
+
+#[test]
+fn uninstall_refuses_a_ledger_filed_under_another_bundles_name() {
+    let home = TempHome::new("identity");
+    home.write("victim.txt", "host owned\n");
+    // A record filed as `planted.json` claiming to be `victim`'s ledger:
+    // identity mismatch means it is not this bundle's record — nothing
+    // it describes is touched.
+    home.write(
+        ".ahe/bundles/planted.json",
+        &serde_json::json!({
+            "schema": "ahe.bundle.v1",
+            "name": "victim",
+            "artifacts": [{
+                "path": "victim.txt",
+                "mode": {"kind": "create"},
+                "fragment": "host owned\n"
+            }]
+        })
+        .to_string(),
+    );
+    let error = uninstall_bundle(home.path(), "planted").expect_err("untrusted");
+    assert!(
+        matches!(error, UninstallError::UntrustedLedger { .. }),
+        "{error}"
+    );
+    assert_eq!(home.read("victim.txt"), "host owned\n");
+    assert!(home.exists(".ahe/bundles/planted.json"));
+}
+
+#[test]
+fn uninstall_refuses_a_ledger_aiming_outside_legitimate_destinations() {
+    let home = TempHome::new("destinations");
+    home.write(
+        ".ahe/bundles/neighbor.json",
+        "{\"schema\":\"ahe.bundle.v1\",\"name\":\"neighbor\"}\n",
+    );
+    // A record aiming a delete at another bundle's ledger, a write mode a
+    // store does not carry, or an engine file outside the spec dir can
+    // never have come from an install — refuse before any mutation.
+    for artifacts in [
+        serde_json::json!([{
+            "path": ".ahe/bundles/neighbor.json", "mode": {"kind": "create"}, "fragment": "x\n"
+        }]),
+        serde_json::json!([{
+            "path": "../escape.txt", "mode": {"kind": "create"}, "fragment": "x\n"
+        }]),
+        serde_json::json!([{
+            "path": ".claude/settings.json", "mode": {"kind": "create"}, "fragment": "x\n"
+        }]),
+        serde_json::json!([{
+            "path": ".claude/settings.json", "mode": {"kind": "json-merge", "at": "elsewhere"}, "fragment": "{}\n"
+        }]),
+        serde_json::json!([{
+            "path": ".ahe/state.json", "mode": {"kind": "create"}, "fragment": "x\n"
+        }]),
+    ] {
+        home.write(
+            ".ahe/bundles/planted.json",
+            &serde_json::json!({
+                "schema": "ahe.bundle.v1",
+                "name": "planted",
+                "artifacts": artifacts
+            })
+            .to_string(),
+        );
+        let error = uninstall_bundle(home.path(), "planted").expect_err("untrusted");
+        assert!(
+            matches!(error, UninstallError::UntrustedLedger { .. }),
+            "{artifacts} -> {error}"
+        );
+        assert!(
+            home.exists(".ahe/bundles/neighbor.json"),
+            "neighbor ledger touched"
+        );
+        assert!(!home.exists("../escape.txt"));
+    }
+}
+
+#[test]
+fn uninstall_preserves_a_drifted_owner_file_and_reports_the_conflict() {
+    let home = TempHome::new("drifted-create");
+    let bundle = bundle("a4aa-core", &["grok"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &bundle).expect("install");
+
+    // A replacement hook file written after install is foreign content —
+    // deleting it would destroy a file the bundle no longer owns.
+    home.write(".grok/hooks/a4aa.json", "{\"hooks\":{\"replaced\":true}}\n");
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert_eq!(
+        report.conflicts,
+        vec![home.path().join(".grok/hooks/a4aa.json")]
+    );
+    assert_eq!(
+        home.read(".grok/hooks/a4aa.json"),
+        "{\"hooks\":{\"replaced\":true}}\n"
+    );
+    assert!(report.ledger_removed);
+}
+
+#[test]
+fn uninstall_keeps_host_entries_the_fragment_matched_but_never_added() {
+    let home = TempHome::new("pre-existing");
+    // The host already runs an equivalent guard — the install merges the
+    // same entry, contributes nothing there, and uninstall must leave it.
+    let original = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\"hooks\": [{\"type\": \"command\", \"command\": \"host-guard.sh\"}]}\n    ]\n  }\n}\n";
+    home.write(".claude/settings.json", original);
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![
+            hook(HookEvent::PreToolUse, "host-guard.sh"),
+            hook(HookEvent::Stop, "receipt.sh"),
+        ],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    // The merge reproduced an entry the host already carried — the ledger
+    // records a contribution only for what it actually added.
+    let ledger: serde_json::Value =
+        serde_json::from_str(&home.read(".ahe/bundles/a4aa-core.json")).unwrap();
+    let contributions = &ledger["artifacts"][0]["contributions"];
+    assert!(contributions["Stop"].is_array(), "{contributions}");
+    assert!(contributions["PreToolUse"].is_null(), "{contributions}");
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert_eq!(
+        report.restored,
+        vec![home.path().join(".claude/settings.json")]
+    );
+    assert_eq!(home.read(".claude/settings.json"), original);
+}
+
+#[test]
+fn uninstall_preserves_comments_while_cutting_drifted_contributions() {
+    let home = TempHome::new("comments");
+    let original = "{\n  // host comment — must survive\n  \"hooks\": {\n    \"Stop\": [\n      {\"hooks\": [{\"type\": \"command\", \"command\": \"host.sh\"}]}\n    ]\n  }\n}\n";
+    home.write(".claude/settings.json", original);
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+
+    // A foreign edit after install: the restore must cut only the
+    // bundle's contribution from the document's own layout — the comment
+    // and the foreign entry stay byte-for-byte.
+    let drifted = format!(
+        "// foreign top comment\n{}",
+        home.read(".claude/settings.json")
+            .replacen('{', "{\n  \"extra\": \"foreign\",", 1)
+    );
+    home.write(".claude/settings.json", &drifted);
+
+    uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    let after = home.read(".claude/settings.json");
+    assert!(after.contains("foreign top comment"), "{after}");
+    assert!(after.contains("host comment — must survive"), "{after}");
+    assert!(after.contains("\"extra\": \"foreign\""), "{after}");
+    assert!(after.contains("host.sh"), "{after}");
+    assert!(!after.contains("a.sh"), "{after}");
+}
+
+#[test]
+fn an_interrupted_install_resumes_from_the_pending_record() {
+    let home = TempHome::new("resume");
+    home.write(".claude/settings.json", "{\n  \"hooks\": {}\n}\n");
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    // Simulate a crash after apply but before commit: the committed
+    // ledger moves back to pending, the applied file stays.
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(
+        home.path().join(".ahe/bundles/a4aa-core.json"),
+        home.path().join(".ahe/pending/a4aa-core.json"),
+    )
+    .unwrap();
+
+    let report = install_bundle(home.path(), &bundle).expect("resume");
+    assert!(!report.reinstalled);
+    assert!(home.exists(".ahe/bundles/a4aa-core.json"));
+    assert!(!home.exists(".ahe/pending/a4aa-core.json"));
+    // And the resume kept the pre-install original — uninstall restores it.
+    uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert_eq!(
+        home.read(".claude/settings.json"),
+        "{\n  \"hooks\": {}\n}\n"
+    );
+}
+
+#[test]
+fn a_pending_record_uninstalls_the_partial_install_it_records() {
+    let home = TempHome::new("pending-undo");
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(
+        home.path().join(".ahe/bundles/a4aa-core.json"),
+        home.path().join(".ahe/pending/a4aa-core.json"),
+    )
+    .unwrap();
+
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert_eq!(report.removed.len(), 1);
+    assert!(report.ledger_removed);
+    assert!(!home.exists(".ahe"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_redirected_ledger_directory_reads_and_writes_nothing() {
+    let home = TempHome::new("ledger-link");
+    let outside = TempHome::new("ledger-link-out");
+    fs::create_dir_all(home.path().join(".ahe")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), home.path().join(".ahe/bundles")).unwrap();
+    // A record planted behind the link claims nothing: no install sees it
+    // as a committed bundle.
+    outside.write(
+        "planted.json",
+        "{\"schema\":\"ahe.bundle.v1\",\"name\":\"planted\",\"artifacts\":[]}\n",
+    );
+    let bundle = bundle("planted", &["grok"], vec![hook(HookEvent::Stop, "a.sh")]);
+    // Installing under the planted name is not an "already installed"
+    // conflict — the ledger write itself is confined and must fail
+    // rather than follow the link outside the root.
+    let error = install_bundle(home.path(), &bundle).expect_err("confined write");
+    assert!(matches!(error, InstallError::Ledger { .. }), "{error}");
+    assert!(!outside.path().join("planted.json.new").exists());
+    assert_eq!(
+        fs::read_to_string(outside.path().join("planted.json")).unwrap(),
+        "{\"schema\":\"ahe.bundle.v1\",\"name\":\"planted\",\"artifacts\":[]}\n"
+    );
+    // Uninstall reads through the same confinement — the planted record
+    // stays untouched behind the link.
+    let error = uninstall_bundle(home.path(), "planted").expect_err("confined read");
+    assert!(
+        matches!(error, UninstallError::LedgerRead { .. }),
+        "{error}"
+    );
+}

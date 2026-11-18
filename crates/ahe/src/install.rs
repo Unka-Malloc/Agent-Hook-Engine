@@ -138,8 +138,8 @@ pub struct HookDecl {
     #[serde(default)]
     pub matcher: Option<String>,
     /// Seconds the agent should allow the hook to run. Generated code
-    /// observers pass it to the spawned process (`execSync`, milliseconds);
-    /// `None` leaves the runtime default — no engine-imposed bound.
+    /// observers pass it to the spawned process as a millisecond kill
+    /// timer; `None` leaves the run unbounded — no engine-imposed bound.
     #[serde(default)]
     pub timeout: Option<u64>,
 }
@@ -336,7 +336,20 @@ pub struct SupportEntry {
     pub note: Option<String>,
 }
 
-fn scope_relative(path: &str) -> bool {
+/// The engine's own namespace under `root`. Artifact targets may only be
+/// lifecycle-spec files below it; the bundle ledger store
+/// ([`LEDGER_DIR`]) and pending records ([`PENDING_DIR`]) are never
+/// artifact targets — a plan deserialized from an untrusted file cannot
+/// aim a write at the record of the installation itself.
+pub(crate) const ENGINE_NAMESPACE: &str = ".ahe";
+/// Installed-bundle ledger records live under `<root>/.ahe/bundles/`.
+pub(crate) const LEDGER_DIR: &str = ".ahe/bundles";
+/// Records of an install that crashed mid-application live under
+/// `<root>/.ahe/pending/` until the install commits or an uninstall
+/// restores what was written.
+pub(crate) const PENDING_DIR: &str = ".ahe/pending";
+
+pub(crate) fn scope_relative(path: &str) -> bool {
     if path.is_empty() || path.contains('\\') {
         return false;
     }
@@ -598,33 +611,40 @@ pub fn adapt(surface: &HookSurface, hooks: &[HookDecl]) -> InstallationPlan {
     plan
 }
 
-/// `execSync` options for one generated observer. The declared bound
+/// Millisecond bound for one generated observer. The declared bound
 /// ([`HookDecl::timeout`], seconds) is carried into the spawn in
 /// milliseconds — a hung or slow observer is killed and reported instead
-/// of stalling the host's event loop. `None` leaves Node's default
-/// (`timeout: 0`, unbounded): the declaration carries no bound, so the
-/// generated code imposes none.
-fn observer_options(hook: &HookDecl) -> String {
+/// of stalling the host's event loop. `None` passes `null`: the
+/// declaration carries no bound, so the generated code imposes none.
+fn observer_timeout_ms(hook: &HookDecl) -> String {
     match hook.timeout {
-        Some(seconds) => format!(
-            "{{ stdio: 'pipe', timeout: {} }}",
-            seconds.saturating_mul(1000)
-        ),
-        None => "{ stdio: 'pipe' }".to_owned(),
+        Some(seconds) => format!("{}", seconds.saturating_mul(1000)),
+        None => "null".to_owned(),
     }
 }
 
-/// Pi extension body: one `pi.on` observer per admitted hook. Observers
-/// never veto — a failed command reports the event, command and reason to
-/// the host log (`console.error`, the extension host's diagnostic channel)
-/// and is never rethrown.
+/// Shared observer runner emitted once per generated extension file.
+/// `spawn` waits asynchronously so the host's event loop is never blocked;
+/// stdout is discarded (`'ignore'`) because an unconsumed stream must never
+/// kill an observer for output volume alone; stderr is kept as a bounded
+/// excerpt for the failure diagnostic; the declared bound kills the child;
+/// and the promise resolves only after the run finished so observers on one
+/// event still await in order. Observers never veto — a failed run reports
+/// the event, command, reason and stderr excerpt to the host log
+/// (`console.error`, the extension host's diagnostic channel) once.
+const OBSERVER_RUNNER: &str = "const a4aaObserve = (command, timeoutMs, event) =>\n  new Promise((resolve) => {\n    const child = spawn(command, { shell: true, stdio: ['ignore', 'ignore', 'pipe'] });\n    let stderr = '';\n    child.stderr.on('data', (chunk) => { if (stderr.length < 8192) stderr += chunk; });\n    const timer = timeoutMs == null ? null : setTimeout(() => child.kill('SIGTERM'), timeoutMs);\n    let reported = false;\n    const fail = (reason) => {\n      if (reported) return;\n      reported = true;\n      console.error('[a4aa] observer hook failed', { event, command, reason, stderr });\n    };\n    child.once('error', (error) => {\n      if (timer) clearTimeout(timer);\n      fail(`spawn: ${String(error)}`);\n      resolve();\n    });\n    child.once('close', (code, signal) => {\n      if (timer) clearTimeout(timer);\n      if (signal || code !== 0) fail(signal ? `killed by ${signal}` : `exit ${code}`);\n      resolve();\n    });\n  });\n";
+
+/// Pi extension body: one `pi.on` observer per admitted hook, each awaiting
+/// [`OBSERVER_RUNNER`].
 fn pi_extension_body(emitted: &[(&str, &HookDecl)]) -> String {
-    let mut body = String::from("// @a4aa-managed\nexport default function (pi) {\n");
+    let mut body = String::from("// @a4aa-managed\nimport { spawn } from 'node:child_process';\n");
+    body.push_str(OBSERVER_RUNNER);
+    body.push_str("export default function (pi) {\n");
     for (event, hook) in emitted {
         let command = serde_json::to_string(&hook.command).unwrap_or_default();
-        let options = observer_options(hook);
+        let timeout = observer_timeout_ms(hook);
         body.push_str(&format!(
-            "  pi.on('{event}', async () => {{ const {{ execSync }} = await import('node:child_process'); try {{ execSync({command}, {options}) }} catch (error) {{ console.error('[a4aa] observer hook failed', {{ event: '{event}', command: {command}, reason: String(error) }}) }} }})\n"
+            "  pi.on('{event}', async () => {{ await a4aaObserve({command}, {timeout}, '{event}') }})\n"
         ));
     }
     body.push_str("}\n");
@@ -634,14 +654,14 @@ fn pi_extension_body(emitted: &[(&str, &HookDecl)]) -> String {
 /// OpenCode plugin body: one event dispatcher per admitted hook, same
 /// fail-open diagnostic contract as [`pi_extension_body`].
 fn opencode_plugin_body(emitted: &[(&str, &HookDecl)]) -> String {
-    let mut body = String::from(
-        "// @a4aa-managed\nexport const a4aaHooks = async () => ({\n  event: async ({ event }) => {\n",
-    );
+    let mut body = String::from("// @a4aa-managed\nimport { spawn } from 'node:child_process';\n");
+    body.push_str(OBSERVER_RUNNER);
+    body.push_str("export const a4aaHooks = async () => ({\n  event: async ({ event }) => {\n");
     for (event, hook) in emitted {
         let command = serde_json::to_string(&hook.command).unwrap_or_default();
-        let options = observer_options(hook);
+        let timeout = observer_timeout_ms(hook);
         body.push_str(&format!(
-            "    if (event.type === '{event}') {{ const {{ execSync }} = await import('node:child_process'); try {{ execSync({command}, {options}) }} catch (error) {{ console.error('[a4aa] observer hook failed', {{ event: '{event}', command: {command}, reason: String(error) }}) }} }}\n"
+            "    if (event.type === '{event}') {{ await a4aaObserve({command}, {timeout}, '{event}') }}\n"
         ));
     }
     body.push_str("  },\n})\n");

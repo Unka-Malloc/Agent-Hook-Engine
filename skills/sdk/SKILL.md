@@ -17,6 +17,9 @@ Embed `ahe` and run hook programs through the library pipeline.
 
 ```rust
 let program = ahe::model::Program::from_json(&doc)?;
+// Compile once: the checker and the evaluator share the compiled regex
+// results (and their diagnostics) held by this object.
+let program = program.compile();
 let errors = ahe::check::check_program(&program);
 if !errors.is_empty() { return Err(format!("{errors:?}").into()); }
 let response = ahe::eval::run_program(&program, event, &payload, &mut state);

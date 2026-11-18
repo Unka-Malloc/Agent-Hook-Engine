@@ -238,11 +238,16 @@ lookup(path): dotted access; camelCase/snake_case segment names coalesce;
               absent → null.
 
 run argv timeout_ms capture:
-  child stdin := event payload; wall-clock bound := timeout_ms (default 15s)
+  child stdin := event payload; wall-clock bound := timeout_ms when
+                  declared — absent ⇒ the child runs to completion, bounded
+                  only by the invocation deadline and the caller's own cancel
   capture unset : stdout parses through the shared contract → ⊕ into Rsp;
                   timeout/crash/non-contract output contributes ∅ + violation
   capture k     : stdout parses as plain JSON → Ckpt[k]; prose output stores
                   the raw string under k (extraction is the program's job)
+  either mode   : output is accepted only after a successful exit and a
+                  complete stdout read — a failed child contributes ∅ + a
+                  violation, never partial output, an approval or a capture
 
 Decision join: ∅ < approve < defer < forward < block — block stays
 absorbing. Escalation outranks suspension because the external validator

@@ -20,13 +20,15 @@ NDJSON service.
 
 ```sh
 ahe run --program program.json --harness devin --event stop \
-    --state-dir state [--timeout-ms 5000] [--verdict verdict.json] \
-    [--scopes scopes.json] < event.json > contract.json
+    --state-dir state [--session ID] [--timeout-ms 5000] \
+    [--verdict verdict.json] [--scopes scopes.json] [--fail-closed] \
+    < event.json > contract.json
 ```
 
 - Each invocation handles one lifecycle event, not a program-to-artifact compilation.
 - Session checkpoints, counters and once-fences persist under `--state-dir`,
-  keyed by the payload's `session_id`; repeated invocations are not stateless.
+  keyed by `--session` or the payload's session id; the id is encoded into a
+  collision-safe file name so two sessions can never share one checkpoint.
 - Diagnostics go to stderr. Invalid invocation or missing required flags,
   an unreadable or unparseable JSON program, an unknown event, an invalid
   `--timeout-ms`/`--verdict`, and a verdict write failure exit 2.
@@ -35,6 +37,8 @@ ahe run --program program.json --harness devin --event stop \
   remaining budget, including the child's stdout drain when a background
   descendant keeps the inherited pipe open. Expiry is fail-open: `{}`, no
   State save, no returned journal/spawn effects, verdict `timed_out: true`.
+  Without it a `run` step's own declared `timeout_ms` governs; a step
+  declaring none runs to completion — there is no undocumented default.
 - `--verdict PATH` atomically writes the `ahe.verdict.v1` conclusion
   (`decision`, `blocked`, `reasons`, `violations`, `emitted`, `timed_out`,
   optional `contract`, plus `defers`/`forwards` when those rulings fired).
@@ -59,6 +63,11 @@ ahe run --program program.json --harness devin --event stop \
 - Accepted emission saves State and executes returned effects. State-save
   failures and evaluation violations are diagnostics, not necessarily a
   nonzero exit. SDK hosts can explicitly reject checker and emitter errors.
+- `--fail-closed` is the enforcement posture: an unreadable or invalid
+  program, a timeout or an emission refusal delivers the harness's own
+  denial contract (or `{}` + exit 2 when the surface cannot express one —
+  treat nonzero exit as deny). Keep default fail-open for observational
+  hooks only.
 - Use the explicit `--timeout-ms` bound when the host needs one; do not add
   undocumented host-side elapsed-time cutoffs that discard the verdict.
 
