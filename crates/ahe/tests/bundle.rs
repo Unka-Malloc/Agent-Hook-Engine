@@ -2613,6 +2613,78 @@ fn a_revert_mark_resolves_when_the_targets_parent_chain_is_gone() {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_reinstall_refuses_to_replace_an_untrusted_ledger() {
+    // A committed ledger that fails custody is not "absent": the ledger
+    // scan drops it, and a fresh install would overwrite the only
+    // rollback baseline an uninstall could use with bytes the bundle
+    // itself wrote — a later uninstall would then leave the hooks in
+    // place. The install refuses before the journal or any artifact is
+    // touched.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("untrusted-ledger-reinstall");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+    let ledger = home.path().join(".ahe/bundles/first.json");
+    let before = fs::read_to_string(&ledger).unwrap();
+    fs::set_permissions(&ledger, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // The preview reports the same refusal the install enforces.
+    let conflicts = bundle_conflicts(home.path(), &manifest).expect("conflicts preview");
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| matches!(c, BundleConflict::UntrustedLedger { .. })),
+        "{conflicts:?}"
+    );
+
+    let error = install_bundle(home.path(), &manifest)
+        .expect_err("an unprovable committed ledger must refuse the reinstall");
+    fs::set_permissions(&ledger, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        matches!(error, InstallError::Conflicts(ref conflicts)
+            if conflicts.iter().any(|c| matches!(c, BundleConflict::UntrustedLedger { .. }))),
+        "{error}"
+    );
+    // The baseline record survived untouched and no journal was parked.
+    assert_eq!(fs::read_to_string(&ledger).unwrap(), before);
+    assert!(!home.exists(".ahe/pending/first.json"));
+
+    // Custody restored, the same reinstall is idempotent.
+    let report = install_bundle(home.path(), &manifest).expect("trusted ledger reinstalls");
+    assert!(report.reinstalled);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_non_regular_pending_record_fails_instead_of_hanging() {
+    // A pending record that is not a regular file — a FIFO with no
+    // writer — must fail the custody check on the opened handle. A
+    // blocking open plus a blind read would park the whole bundle store
+    // on a pipe that never delivers a byte.
+    let home = TempHome::new("fifo-journal");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+
+    let pending = home.path().join(".ahe/pending/first.json");
+    fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg("-m")
+        .arg("600")
+        .arg(&pending)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+
+    let error = uninstall_bundle(home.path(), "first")
+        .expect_err("a FIFO journal refuses instead of hanging");
+    assert!(
+        matches!(error, UninstallError::UntrustedLedger { .. }),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_reinstall_drops_the_journal_only_after_the_record_is_confirmed() {
     // A stray journal beside an equal committed ledger is the previous
     // commit's crash window: the reinstall confirms the ledger's entry

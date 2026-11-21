@@ -343,6 +343,36 @@ fn state_save_beneath_a_search_only_ancestor_initializes() {
 
 #[test]
 #[cfg(unix)]
+fn a_state_dir_entry_under_a_writable_search_only_parent_must_be_confirmed() {
+    // Mode 0300 grants write and search without read: the engine can
+    // create the state directory's entry but can never open the parent
+    // to confirm it. Accepting the directory would let a crash lose the
+    // entry — and the state beneath it — so the save refuses rather
+    // than reporting a durability it cannot prove. A retry sees the
+    // same refusal: the entry still needs confirming.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("state-write-only-gate");
+    let gate = home.path().join("gate");
+    let dir = gate.join("state");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o300)).unwrap();
+
+    let result = ahe::eval::State::default().save(&dir, "s1");
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        result.is_err(),
+        "an entry the engine can create but cannot confirm must refuse"
+    );
+    // The retry is refused the same way — the unconfirmed entry is not
+    // read as established just because the directory is visible.
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o300)).unwrap();
+    let result = ahe::eval::State::default().save(&dir, "s1");
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.is_err(), "a retry still cannot confirm the entry");
+}
+
+#[test]
+#[cfg(unix)]
 fn an_owner_only_chain_reaches_the_unopenable_ancestor_and_stops() {
     // A directory left visible by a failed earlier sync must be
     // confirmed on the retry — private_dir walks the contiguous

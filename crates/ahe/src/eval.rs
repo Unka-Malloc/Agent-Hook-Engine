@@ -325,11 +325,14 @@ impl State {
 pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         extern "C" {
             fn geteuid() -> u32;
+            fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
         }
-        // SAFETY: geteuid has no failure mode.
+        // SAFETY: geteuid and access have no failure mode beyond their
+        // return values.
         let euid = unsafe { geteuid() };
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -341,11 +344,9 @@ pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
         // whose parent sync failed is confirmed on the retry rather
         // than read as established. Each fsync confirms the child's
         // entry inside the directory synced; the walk stops where the
-        // engine's reach ends — a component it plainly did not create,
-        // or an ancestor it cannot open at all (traversal without
-        // directory listing is all a create ever needed). The empty
-        // tail of a relative path is the process's own cwd — the
-        // topmost component's parent.
+        // engine's reach ends — a component it plainly did not create.
+        // The empty tail of a relative path is the process's own cwd —
+        // the topmost component's parent.
         for (child, parent) in dir.ancestors().zip(dir.ancestors().skip(1)) {
             let engine_owned = std::fs::symlink_metadata(child).is_ok_and(|meta| {
                 meta.is_dir() && meta.uid() == euid && meta.permissions().mode() & 0o077 == 0
@@ -363,11 +364,26 @@ pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
                 Err(error)
                     if matches!(
                         error.kind(),
-                        std::io::ErrorKind::NotFound
-                            | std::io::ErrorKind::NotADirectory
-                            | std::io::ErrorKind::PermissionDenied
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) =>
                 {
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // An unopenable parent bounds the confirmation only
+                    // when the engine could never have created the entry
+                    // there — a pre-existing ancestor granting traversal
+                    // but not write. A parent granting write+search
+                    // (mode 0300 grants both without read) *could* host
+                    // an entry this call or a crashed earlier attempt
+                    // made: that entry cannot be left unconfirmed, so
+                    // the failure stands. W_OK|X_OK.
+                    let in_reach = std::ffi::CString::new(parent.as_os_str().as_bytes())
+                        .ok()
+                        .is_some_and(|name| unsafe { access(name.as_ptr(), 3) } == 0);
+                    if in_reach {
+                        return Err(error);
+                    }
                     break;
                 }
                 Err(error) => return Err(error),

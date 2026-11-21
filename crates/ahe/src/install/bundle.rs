@@ -176,6 +176,11 @@ pub enum BundleConflict {
     /// The existing host document cannot be read or parsed, so the merge
     /// could not be verified.
     UnreadableHostDocument { path: PathBuf, message: String },
+    /// A ledger record is filed under this bundle's name but fails
+    /// custody or provenance — the ledger scan drops it, so installing
+    /// over it would replace the only rollback baseline with bytes the
+    /// bundle itself wrote. The install refuses.
+    UntrustedLedger { path: PathBuf, message: String },
 }
 
 impl fmt::Display for BundleConflict {
@@ -203,6 +208,13 @@ impl fmt::Display for BundleConflict {
             BundleConflict::UnreadableHostDocument { path, message } => {
                 write!(f, "cannot merge {}: {message}", path.display())
             }
+            BundleConflict::UntrustedLedger { path, message } => {
+                write!(
+                    f,
+                    "cannot replace untrusted bundle ledger {}: {message}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -216,9 +228,22 @@ pub fn bundle_conflicts(root: &Path, bundle: &Bundle) -> Result<Vec<BundleConfli
     let pending = load_pending_records(root)
         .map_err(|error| vec![format!("cannot read pending bundle records: {error}")])?;
     let states = prepare_targets(root, &plan);
-    Ok(conflicts_for(
-        root, bundle, &plan, &ledgers, &pending, &states,
-    ))
+    let mut conflicts = conflicts_for(root, bundle, &plan, &ledgers, &pending, &states);
+    // The same-name record gate the install refuses on must show in the
+    // preview too: the ledger scan drops a record custody or provenance
+    // cannot clear, which would otherwise read as "no committed record".
+    if let Some(message) = committed_record_refusal(root, &bundle.name)
+        .map_err(|error| vec![format!("cannot read bundle ledgers: {error}")])?
+    {
+        conflicts.insert(
+            0,
+            BundleConflict::UntrustedLedger {
+                path: ledger_path(root, &bundle.name),
+                message,
+            },
+        );
+    }
+    Ok(conflicts)
 }
 
 /// The conflict pass [`install_bundle`] and [`bundle_conflicts`] share —
@@ -785,6 +810,28 @@ fn load_ledgers(root: &Path) -> io::Result<Vec<Ledger>> {
     load_records(root, LEDGER_DIR)
 }
 
+/// Why replacing the committed record filed under `name` must refuse,
+/// or `None` when no unprovable record is parked there. `load_ledgers`
+/// drops records custody or provenance cannot clear — the right call
+/// for a foreign bundle's file — but a record parked under *this* name
+/// is not "absent": a fresh install would overwrite it, trading the
+/// only rollback baseline an uninstall could use for bytes the bundle
+/// itself wrote. `Some(message)` means the record exists and cannot be
+/// proven — the install refuses before the journal or any artifact is
+/// touched.
+fn committed_record_refusal(root: &Path, name: &str) -> io::Result<Option<String>> {
+    match read_ledger_record(root, &ledger_relative(name))? {
+        LedgerRead::Missing => Ok(None),
+        LedgerRead::Untrusted => Ok(Some(
+            "ledger record is not an owner-only engine file".to_owned(),
+        )),
+        LedgerRead::Trusted(text) => match parse_ledger(&text, name) {
+            Ok(_) => Ok(None),
+            Err(message) => Ok(Some(message)),
+        },
+    }
+}
+
 /// Every trusted pending record parked under `.ahe/pending/` — evidence
 /// an interrupted install left behind. Its claims conflict the same way
 /// a committed ledger's do: the files it proves ownership of stay
@@ -1007,6 +1054,30 @@ fn commit_ledger(root: &Path, name: &str, ledger: &Ledger) -> LedgerCommit {
     }
 }
 
+/// Drop a committed install's recovery journal — the removal must be
+/// durable before success may be reported: a journal that survives, or
+/// an unlink whose parent sync failed, leaves stale recovery evidence a
+/// crash can re-expose over the committed ledger. `NotFound` still
+/// confirms the visible absence is durable; anything else fails so the
+/// committed record — not a claimed success — is what a retry starts
+/// from.
+fn drop_pending_journal(root: &Path, name: &str) -> io::Result<()> {
+    let relative = pending_relative(name);
+    match remove_confined(root, &relative) {
+        Ok(()) => Ok(()),
+        // The unlink landed; only its directory entry went unconfirmed.
+        // Confirm it — a crash can resurrect the journal behind a
+        // reported success.
+        Err(error) if mutated_but_unconfirmed(&error) => sync_parent_confined(root, &relative),
+        // Already gone — possibly by an unlink whose entry was never
+        // confirmed; the visible absence must be durable the same way.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            sync_parent_confined(root, &relative)
+        }
+        Err(source) => Err(source),
+    }
+}
+
 /// Restore what a committed-write failure leaves applied, journaling
 /// each revert like the apply-time rollback: a reverted path drops its
 /// proof — or hands it back to the evidence the attempt shadowed —
@@ -1218,6 +1289,14 @@ pub enum InstallError {
     /// mutated; a retry resolves the mark once the target reads or its
     /// entry confirms.
     Pending { path: PathBuf, message: String },
+    /// The ledger committed but its recovery journal could not be
+    /// dropped — the unlink refused, or it landed while the parent
+    /// directory entry stayed unconfirmed. The committed record is
+    /// preserved and describes the applied tree; a retry of the same
+    /// install removes the leftover journal idempotently. Reporting
+    /// success here would let stale recovery evidence survive, or a
+    /// crash re-expose it over the committed ledger.
+    Cleanup { path: PathBuf, source: io::Error },
 }
 
 impl fmt::Display for InstallError {
@@ -1258,6 +1337,13 @@ impl fmt::Display for InstallError {
             InstallError::Pending { path, message } => {
                 write!(f, "pending bundle journal {}: {message}", path.display())
             }
+            InstallError::Cleanup { path, source } => {
+                write!(
+                    f,
+                    "cannot remove pending bundle journal {}: {source}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -1265,7 +1351,9 @@ impl fmt::Display for InstallError {
 impl std::error::Error for InstallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            InstallError::Read { source, .. } | InstallError::Ledger { source, .. } => Some(source),
+            InstallError::Read { source, .. }
+            | InstallError::Ledger { source, .. }
+            | InstallError::Cleanup { source, .. } => Some(source),
             InstallError::Apply(error) => error.source(),
             _ => None,
         }
@@ -1316,6 +1404,26 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             source,
             unrestored: Vec::new(),
         })?;
+        // A record filed under this bundle's name that custody or
+        // provenance cannot clear is not absent — the ledger scan drops
+        // it, and installing a fresh ledger over it would trade the only
+        // rollback baseline an uninstall could use for bytes the bundle
+        // itself wrote. Refuse the replacement before preparing the
+        // journal or touching any artifact.
+        if let Some(message) =
+            committed_record_refusal(root, &bundle.name).map_err(|source| InstallError::Ledger {
+                path: ledger_path(root, &bundle.name),
+                source,
+                unrestored: Vec::new(),
+            })?
+        {
+            return Err(InstallError::Conflicts(vec![
+                BundleConflict::UntrustedLedger {
+                    path: ledger_path(root, &bundle.name),
+                    message,
+                },
+            ]));
+        }
         // Under the install lock the resolution is persisted: a pending
         // mark reconciled `Unwritten` cannot resurrect later as
         // `Written` when a peer's install re-creates the recorded bytes.
@@ -1683,8 +1791,12 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 })?;
             }
             // A stray pending record means a previous commit crashed after
-            // writing the ledger — clean it up and report idempotent success.
-            let _ = remove_confined(root, &pending_relative(&bundle.name));
+            // writing the ledger — clean it up and report idempotent
+            // success only once the removal is confirmed durable.
+            drop_pending_journal(root, &bundle.name).map_err(|source| InstallError::Cleanup {
+                path: pending_file.clone(),
+                source,
+            })?;
             release_install_lock(root, install_lock);
             return Ok(InstallReport {
                 name: bundle.name.clone(),
@@ -1724,8 +1836,15 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 });
             }
         }
-        // Committed — the pending record's job is done.
-        let _ = remove_confined(root, &pending_relative(&bundle.name));
+        // Committed — the pending record's job is done. Its removal must
+        // be durable before success is reported: a journal that survives,
+        // or an unlink whose entry went unconfirmed, is stale recovery
+        // evidence a crash can re-expose over the committed ledger. The
+        // committed record stays for a retry to finish the cleanup.
+        drop_pending_journal(root, &bundle.name).map_err(|source| InstallError::Cleanup {
+            path: pending_file.clone(),
+            source,
+        })?;
         let _ = remove_dir_confined(root, Path::new(PENDING_DIR));
         release_install_lock(root, install_lock);
         return Ok(InstallReport {

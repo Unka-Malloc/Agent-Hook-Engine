@@ -505,6 +505,7 @@ mod anchored {
         pub const CREAT: i32 = 0x0200;
         pub const EXCL: i32 = 0x0800;
         pub const NOFOLLOW: i32 = 0x0100;
+        pub const NONBLOCK: i32 = 0x0004;
         pub const DIRECTORY: i32 = 0x0010_0000;
         pub const CLOEXEC: i32 = 0x0100_0000;
     }
@@ -516,6 +517,7 @@ mod anchored {
         pub const CREAT: i32 = 0o100;
         pub const EXCL: i32 = 0o200;
         pub const NOFOLLOW: i32 = 0o400000;
+        pub const NONBLOCK: i32 = 0o4000;
         pub const DIRECTORY: i32 = 0o200000;
         pub const CLOEXEC: i32 = 0o2000000;
     }
@@ -732,7 +734,7 @@ mod anchored {
             openat(
                 dir.as_raw_fd(),
                 name.as_ptr(),
-                oflags::RDONLY | oflags::NOFOLLOW | oflags::CLOEXEC,
+                oflags::RDONLY | oflags::NOFOLLOW | oflags::NONBLOCK | oflags::CLOEXEC,
                 0,
             )
         };
@@ -741,6 +743,16 @@ mod anchored {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        // A blocking open would already have waited on a writer-less
+        // FIFO; the non-blocking open plus this type gate keeps any
+        // non-regular target from ever being read — a device or pipe's
+        // bytes are not a host document.
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("confined path {} is not a regular file", relative.display()),
+            ));
+        }
         let mut text = String::new();
         use io::Read;
         file.read_to_string(&mut text)?;
@@ -750,7 +762,11 @@ mod anchored {
     /// `fstat` + `read_to_string` on one anchored open: the returned bytes
     /// provably belong to the inode the metadata describes — a name swapped
     /// between a check and a use cannot make a different file pass the
-    /// custody test one descriptor answered.
+    /// custody test one descriptor answered. The open is non-blocking and
+    /// the file type is proven on the handle before a byte is read: a
+    /// record that is not a regular file — a FIFO a blocking open would
+    /// park on — answers its metadata with empty content and never
+    /// reaches a read at all.
     pub(super) fn read_stat_beneath(
         root: &Path,
         relative: &Path,
@@ -765,7 +781,7 @@ mod anchored {
             openat(
                 dir.as_raw_fd(),
                 name.as_ptr(),
-                oflags::RDONLY | oflags::NOFOLLOW | oflags::CLOEXEC,
+                oflags::RDONLY | oflags::NOFOLLOW | oflags::NONBLOCK | oflags::CLOEXEC,
                 0,
             )
         };
@@ -775,6 +791,9 @@ mod anchored {
             Err(error) => return Err(error),
         };
         let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Ok(Some((meta, String::new())));
+        }
         let mut text = String::new();
         use io::Read;
         file.read_to_string(&mut text)?;
@@ -793,14 +812,16 @@ mod anchored {
         let dir = open_beneath(root, &parent, true)?;
         let dirfd = dir.as_raw_fd();
         // The target's own current mode — read through the same no-follow
-        // fd so a swapped-in symlink cannot widen what we preserve.
+        // fd so a swapped-in symlink cannot widen what we preserve. The
+        // probe is non-blocking: a non-regular target (a writer-less FIFO)
+        // must fail the metadata read, not park the write.
         #[cfg(unix)]
         let mode = {
             let fd = unsafe {
                 openat(
                     dirfd,
                     name.as_ptr(),
-                    oflags::RDONLY | oflags::NOFOLLOW | oflags::CLOEXEC,
+                    oflags::RDONLY | oflags::NOFOLLOW | oflags::NONBLOCK | oflags::CLOEXEC,
                     0,
                 )
             };
