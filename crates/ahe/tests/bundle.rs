@@ -1505,6 +1505,94 @@ fn a_rolled_back_write_never_confers_ownership() {
 }
 
 #[test]
+fn a_failed_commit_journals_the_revert() {
+    // A ledger write that fails after the apply must journal its
+    // restore like an apply-time rollback — otherwise a reverted
+    // artifact keeps a `Written` mark and a user's later identical
+    // file is deleted as engine work.
+    let home = TempHome::new("commit-revert-journal");
+    // The ledger destination can never be made private — the commit
+    // fails after the apply and the journaled restore must run.
+    home.write(".ahe/bundles", "not a directory\n");
+    let mut manifest = bundle("kit", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extra.txt"),
+        content: "engine\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    assert!(matches!(
+        install_bundle(home.path(), &manifest),
+        Err(InstallError::Ledger { .. })
+    ));
+    assert!(!home.exists("extra.txt"), "the restore reverted the write");
+
+    // The user later creates the identical file — the journal no
+    // longer claims it.
+    home.write("extra.txt", "engine\n");
+    let report = uninstall_bundle(home.path(), "kit").unwrap_or_default();
+    assert!(
+        home.exists("extra.txt"),
+        "the user's matching file survives: {report:?}"
+    );
+    assert_eq!(home.read("extra.txt"), "engine\n");
+}
+
+#[test]
+fn a_reverted_retry_hands_back_the_established_proof() {
+    // A retry's Intent shadows the only ownership mark; when that retry
+    // is rolled back the journal must restore the shadowed proof —
+    // not leave the record Unwritten while the engine's entries are
+    // still on disk.
+    let home = TempHome::new("revert-restores-proof");
+    // An earlier interrupted install proved a two-entry merge into
+    // conf.json; the user removed one entry, and the retry fails
+    // mid-apply at the scalar merge.
+    home.write("conf.json", "{\"mine\":{\"a\":1}}\n");
+    home.write("doc.json", "{\"x\":5}\n");
+    let mut manifest = bundle("kit", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![
+        Artifact {
+            path: PathBuf::from("conf.json"),
+            content: "{\"a\":1,\"b\":2}".to_owned(),
+            mode: WriteMode::JsonMerge {
+                at: "mine".to_owned(),
+            },
+        },
+        Artifact {
+            path: PathBuf::from("doc.json"),
+            content: "{\"y\":1}".to_owned(),
+            mode: WriteMode::JsonMerge { at: "x".to_owned() },
+        },
+    ];
+    // The first interrupted attempt leaves its journal; it now records
+    // the earlier *proven* write of both merge entries.
+    assert!(install_bundle(home.path(), &manifest).is_err());
+    let mut journal: serde_json::Value =
+        serde_json::from_str(&home.read(".ahe/pending/kit.json")).unwrap();
+    let conf = journal["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a["path"] == "conf.json")
+        .expect("conf artifact");
+    conf["applied"] = serde_json::json!("written");
+    conf["original"] = serde_json::json!("{\"mine\":{}}");
+    conf["written"] = serde_json::json!("{\"mine\":{\"a\":1,\"b\":2}}");
+    conf["contributions"] = serde_json::json!({"a": 1, "b": 2});
+    home.write_engine(".ahe/pending/kit.json", &journal.to_string());
+
+    // The retry fails the same way — but its rollback now hands the
+    // record back to the proven mark instead of clearing it.
+    assert!(install_bundle(home.path(), &manifest).is_err());
+    uninstall_bundle(home.path(), "kit").expect("uninstall");
+    let doc: serde_json::Value = serde_json::from_str(&home.read("conf.json")).unwrap();
+    assert!(
+        doc["mine"].as_object().is_some_and(|m| m.is_empty()),
+        "the established proof still owns the entry it wrote: {doc}"
+    );
+}
+
+#[test]
 fn a_baseline_drift_before_apply_reregisters_the_pending_record() {
     let home = TempHome::new("drift-reregister");
     home.write(

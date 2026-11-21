@@ -976,20 +976,17 @@ fn rollback(
         .iter()
         .map(|a| (a.relative.clone(), a.original.clone(), a.written.clone()))
         .collect();
-    let failures = restore_originals(root, &originals);
-    // Each write the restore successfully reverted must drop its journal
-    // proof — a `Written` mark outliving the revert would let a later
-    // matching user file be claimed as engine work. Evidence for writes
-    // the restore could not revert is retained: those files still hold
-    // the attempt's bytes. A persist failure here is best-effort — the
-    // stale mark errs toward preserving, not deleting.
-    let reverted: Vec<&Applied> = applied
-        .iter()
-        .filter(|a| !failures.iter().any(|(path, _)| path == &a.relative))
-        .collect();
-    for record in reverted {
-        let _ = on_applied(record, WriteStage::Reverted);
-    }
+    let failures = restore_originals(root, &originals, &mut |relative, status| {
+        // A skip is not a revert: the file moved on under newer bytes but
+        // may still carry this attempt's merge contributions — the journal
+        // proof stays either way and only a true revert drops it.
+        if status == RevertStatus::Reverted {
+            if let Some(record) = applied.iter().find(|a| a.relative == relative) {
+                on_applied(record, WriteStage::Reverted)?;
+            }
+        }
+        Ok(())
+    });
     if failures.is_empty() {
         failure
     } else {
@@ -1010,8 +1007,23 @@ fn rollback(
 /// writer and is left alone. Only entries the attempt recorded are
 /// touched, and a missing restore baseline reports `unrestored` rather
 /// than guessing.
-pub(crate) fn restore_applied(root: &Path, report: &ApplyReport) -> Vec<String> {
-    restore_originals(root, &report.originals)
+/// Per-path outcome of a restore pass. `Reverted` means the file was
+/// put back to its pre-attempt bytes (or removed when it had none) or
+/// was already gone — nothing the attempt wrote remains. `Skipped`
+/// means the file moved on under newer bytes: the revert left it alone
+/// by design, and the attempt's contributions may still be inside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RevertStatus {
+    Reverted,
+    Skipped,
+}
+
+pub(crate) fn restore_applied(
+    root: &Path,
+    report: &ApplyReport,
+    notify: &mut dyn FnMut(&Path, RevertStatus) -> io::Result<()>,
+) -> Vec<String> {
+    restore_originals(root, &report.originals, notify)
         .into_iter()
         .map(|(path, message)| format!("{}: {message}", path.display()))
         .collect()
@@ -1020,6 +1032,7 @@ pub(crate) fn restore_applied(root: &Path, report: &ApplyReport) -> Vec<String> 
 fn restore_originals(
     root: &Path,
     originals: &[(PathBuf, Option<String>, String)],
+    notify: &mut dyn FnMut(&Path, RevertStatus) -> io::Result<()>,
 ) -> Vec<(PathBuf, String)> {
     let mut failures = Vec::new();
     for (relative, original, written) in originals.iter().rev() {
@@ -1027,24 +1040,42 @@ fn restore_originals(
         // bytes: a target that changed since belongs to a newer writer —
         // reverting it would roll back work the attempt never saw, and a
         // `None` baseline deleting it would destroy the new content.
-        let outcome = match read_confined(root, relative) {
+        let status = match read_confined(root, relative) {
             Ok(current) if current.as_deref() == Some(written.as_str()) => {
-                match original.as_deref() {
+                let reverted = match original.as_deref() {
                     Some(text) => write_confined(root, relative, text),
                     None => match remove_confined(root, relative) {
                         Ok(()) => Ok(()),
                         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                         Err(error) => Err(error),
                     },
+                };
+                match reverted {
+                    Ok(()) => Some(RevertStatus::Reverted),
+                    Err(error) => {
+                        failures.push((relative.clone(), error.to_string()));
+                        None
+                    }
                 }
             }
-            // Moved on or already gone — nothing this attempt owns
-            // remains to restore.
-            Ok(_) => Ok(()),
-            Err(error) => Err(error),
+            // Moved on under newer bytes — left alone by design, but
+            // the attempt's merge contributions may still be inside, so
+            // the caller must not treat this as a successful revert.
+            Ok(Some(_)) => Some(RevertStatus::Skipped),
+            // Already gone — nothing this attempt owns remains.
+            Ok(None) => Some(RevertStatus::Reverted),
+            Err(error) => {
+                failures.push((relative.clone(), error.to_string()));
+                None
+            }
         };
-        if let Err(error) = outcome {
-            failures.push((relative.clone(), error.to_string()));
+        // Notify before the next restore: each journal transition is
+        // durable before the batch continues, and a listener failure
+        // is reported rather than leaving a stale mark unremarked.
+        if let Some(status) = status {
+            if let Err(error) = notify(relative, status) {
+                failures.push((relative.clone(), format!("journal: {error}")));
+            }
         }
     }
     failures
@@ -1851,5 +1882,79 @@ mod tests {
         )
         .expect("second merge");
         assert_eq!(first, second);
+    }
+
+    fn restore_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ahe-restore-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("restore root");
+        root
+    }
+
+    #[test]
+    fn a_moved_on_target_is_skipped_not_reverted() {
+        // A file that changed since the write is left alone by design —
+        // but the attempt's merge contributions may still be inside, so
+        // the outcome must not read as a successful revert.
+        let root = restore_root("skip");
+        std::fs::write(root.join("doc.json"), "moved-on\n").unwrap();
+        let originals = vec![(
+            PathBuf::from("doc.json"),
+            Some("baseline\n".to_owned()),
+            "engine\n".to_owned(),
+        )];
+        let mut seen = Vec::new();
+        let failures = restore_originals(&root, &originals, &mut |relative, status| {
+            seen.push((relative.to_owned(), status));
+            Ok(())
+        });
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(
+            seen,
+            vec![(PathBuf::from("doc.json"), RevertStatus::Skipped)]
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("doc.json")).unwrap(),
+            "moved-on\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_revert_reports_each_path_before_the_next_restore() {
+        // Notify fires per path in restore order — a journal update can
+        // be durable before the batch continues — and a listener error
+        // surfaces as a failure rather than leaving a stale mark
+        // unremarked.
+        let root = restore_root("order");
+        std::fs::write(root.join("a.txt"), "engine\n").unwrap();
+        std::fs::write(root.join("b.txt"), "engine\n").unwrap();
+        let originals = vec![
+            (PathBuf::from("a.txt"), None, "engine\n".to_owned()),
+            (PathBuf::from("b.txt"), None, "engine\n".to_owned()),
+        ];
+        let mut order = Vec::new();
+        let failures = restore_originals(&root, &originals, &mut |relative, status| {
+            order.push((relative.to_owned(), status));
+            Ok(())
+        });
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(
+            order,
+            vec![
+                (PathBuf::from("b.txt"), RevertStatus::Reverted),
+                (PathBuf::from("a.txt"), RevertStatus::Reverted),
+            ]
+        );
+        assert!(!root.join("a.txt").exists() && !root.join("b.txt").exists());
+
+        std::fs::write(root.join("c.txt"), "engine\n").unwrap();
+        let originals = vec![(PathBuf::from("c.txt"), None, "engine\n".to_owned())];
+        let failures = restore_originals(&root, &originals, &mut |_, _| {
+            Err(io::Error::other("disk full"))
+        });
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].1.contains("journal"), "{failures:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

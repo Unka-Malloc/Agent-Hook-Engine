@@ -416,6 +416,15 @@ struct LedgerArtifact {
         deserialize_with = "de_applied"
     )]
     applied: Option<AppliedOwnership>,
+    /// The evidence this attempt shadowed — a snapshot of the record as
+    /// it stood before the current attempt's `Intent` overwrote its
+    /// mark. Only ever present on a pending journal mid-attempt: a
+    /// revert restores it (an interrupted retry must not discard proof
+    /// an earlier attempt established), and an `Intent` mark that never
+    /// landed resolves back to it when the write cannot be proven. The
+    /// committed ledger never carries one — evidence there is settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior: Option<Box<LedgerArtifact>>,
 }
 
 /// The recorded applied-ownership state — serialized explicitly as a
@@ -778,28 +787,89 @@ fn reconcile_intents(root: &Path, ledger: &mut Ledger) {
         if artifact.applied != Some(AppliedOwnership::Intent) {
             continue;
         }
-        artifact.applied = Some(match read_confined(root, Path::new(&artifact.path)) {
+        let live = read_confined(root, Path::new(&artifact.path));
+        // Live bytes still at the recorded baseline prove the write
+        // never ran — even a degenerate intent whose recorded bytes
+        // happen to match (a no-op write) owns nothing.
+        if matches!(&live, Ok(live) if live == &artifact.original) {
+            artifact.applied = Some(AppliedOwnership::Unwritten);
+            artifact.prior = None;
+            continue;
+        }
+        // Live bytes equal to the recorded intent prove this write
+        // landed — the unioned fields the intent stage built stand.
+        let landed = matches!(&live, Ok(live)
+            if artifact
+                .written
+                .as_deref()
+                .is_some_and(|w| live.as_deref() == Some(w)));
+        if landed {
+            artifact.applied = Some(AppliedOwnership::Written);
+            artifact.prior = None;
+            continue;
+        }
+        if let Some(prior) = artifact.prior.take() {
+            // The write cannot be proven to have landed — restore the
+            // evidence it shadowed rather than discarding earlier
+            // proof under a mark that proves nothing.
+            *artifact = *prior;
+            continue;
+        }
+        artifact.applied = Some(match live {
             // An unreadable target cannot prove the write never ran.
             Err(_) => AppliedOwnership::Written,
-            Ok(live) if live == artifact.original => AppliedOwnership::Unwritten,
-            // Live bytes equal to the recorded intent prove this write
-            // landed; anything else is a foreign edit the intent mark
-            // must not claim — ownership stays uncertain and restore
-            // preserves the file rather than removing proven-nothing.
-            Ok(live)
-                if artifact
-                    .written
-                    .as_deref()
-                    .is_some_and(|w| live.as_deref() == Some(w)) =>
-            {
-                AppliedOwnership::Written
-            }
+            // Anything else is a foreign edit the intent mark must not
+            // claim — ownership stays uncertain and restore preserves
+            // the file rather than removing proven-nothing.
             Ok(_) if artifact.written.is_some() => AppliedOwnership::Unknown,
             // Legacy pending records carry no `written` — the old
             // conservative reading stands.
             Ok(_) => AppliedOwnership::Written,
         });
     }
+}
+
+/// Drop a reverted write's claim while keeping the evidence the attempt
+/// shadowed: a retry restoring to an earlier baseline must hand the
+/// mark back to what prior writes proved, not clear it to nothing.
+/// When no shadow exists — a first attempt — the write's proof drops
+/// outright so a later file carrying the same bytes is never claimed.
+fn revert_record(record: &mut LedgerArtifact) {
+    if let Some(prior) = record.prior.take() {
+        *record = *prior;
+    } else {
+        record.applied = Some(AppliedOwnership::Unwritten);
+        record.written = None;
+    }
+}
+
+/// Restore what a committed-write failure leaves applied, journaling
+/// each revert like the apply-time rollback: a reverted path drops its
+/// proof — or hands it back to the evidence the attempt shadowed —
+/// durably before the next restore runs, so a crash mid-restore never
+/// leaves a reverted file still marked `Written`. Skipped paths keep
+/// their marks: a moved-on file may still carry the attempt's
+/// contributions.
+fn restore_applied_journaled(
+    root: &Path,
+    apply: &super::apply::ApplyReport,
+    ledger: &mut Ledger,
+    name: &str,
+) -> Vec<String> {
+    super::apply::restore_applied(root, apply, &mut |relative, status| {
+        if status != super::apply::RevertStatus::Reverted {
+            return Ok(());
+        }
+        let Some(record) = ledger
+            .artifacts
+            .iter_mut()
+            .find(|a| a.path == relative.to_string_lossy())
+        else {
+            return Ok(());
+        };
+        revert_record(record);
+        write_confined(root, &pending_relative(name), &ledger_text(ledger))
+    })
 }
 
 /// Fold a pending journal's evidence into the committed ledger the
@@ -833,7 +903,11 @@ fn merge_pending_evidence(ledger: &mut Ledger, pending: &Ledger) {
             .find(|record| record.path == park.path)
         else {
             if proven {
-                ledger.artifacts.push(park.clone());
+                let mut park = park.clone();
+                // Shadow evidence is mid-attempt state — once the mark it
+                // guarded is resolved into the ledger, it settles.
+                park.prior = None;
+                ledger.artifacts.push(park);
             }
             continue;
         };
@@ -861,6 +935,7 @@ fn merge_pending_evidence(ledger: &mut Ledger, pending: &Ledger) {
                 record.written = park.written.clone();
             }
         }
+        record.prior = None;
     }
 }
 
@@ -1171,14 +1246,13 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 return Ok(());
             };
             match stage {
-                // A rolled-back write owns nothing: drop the proof so a
-                // later file carrying the same bytes — whoever wrote it —
-                // is never claimed. Evidence stays for writes the
-                // rollback could not revert (they never reach this arm).
-                WriteStage::Reverted => {
-                    record.applied = Some(AppliedOwnership::Unwritten);
-                    record.written = None;
-                }
+                // A rolled-back write restores whatever evidence it
+                // shadowed — an earlier attempt's proven mark stands —
+                // or drops the proof entirely when there was none, so a
+                // later file carrying the same bytes is never claimed.
+                // Evidence stays for writes the rollback could not
+                // revert (they never reach this arm).
+                WriteStage::Reverted => revert_record(record),
                 // Landed after this attempt's own Intent: the per-attempt
                 // fields were set at the intent stage — only the mark
                 // upgrades.
@@ -1193,6 +1267,16 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                     // *projection*, not proof — the first proven write
                     // replaces them with the delta it demonstrably added
                     // and adopts the baseline it actually observed.
+                    if record.prior.is_none() {
+                        // Park the evidence this attempt is about to
+                        // overwrite: a revert — or a later reader finding
+                        // the `Intent` never landed — restores exactly
+                        // what earlier writes proved.
+                        record.prior = Some(Box::new(LedgerArtifact {
+                            prior: None,
+                            ..record.clone()
+                        }));
+                    }
                     let proven = matches!(record.applied, None | Some(AppliedOwnership::Written));
                     record.applied = Some(match stage {
                         WriteStage::Intent => AppliedOwnership::Intent,
@@ -1270,24 +1354,38 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 }
             };
         }
+        // The committed record carries only settled evidence — `prior`
+        // shadows are mid-attempt state, kept on `ledger` itself because
+        // a failed commit's restore still needs them to hand ownership
+        // back to what earlier writes proved.
+        let mut settled = ledger.clone();
+        for artifact in &mut settled.artifacts {
+            artifact.prior = None;
+        }
         if reinstalled {
             // A repeat install that actually rewrote targets commits the
             // upgraded ownership evidence — uninstall must not preserve a
             // file this run demonstrably wrote.
-            if &ledger != committed.expect("checked") {
+            if &settled != committed.expect("checked") {
                 if let Err(source) =
                     crate::eval::private_dir(&root.join(LEDGER_DIR)).and_then(|()| {
-                        write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&ledger))
+                        write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&settled))
                     })
                 {
                     // The committed record stays the old one — restore
                     // only what this attempt wrote, to the bytes each
                     // target held immediately before the apply, so the
-                    // tree matches the ledger that describes it.
+                    // tree matches the ledger that describes it. The
+                    // journal records each revert as it lands.
                     return Err(InstallError::Ledger {
                         path: ledger_file,
                         source,
-                        unrestored: super::apply::restore_applied(root, &apply),
+                        unrestored: restore_applied_journaled(
+                            root,
+                            &apply,
+                            &mut ledger,
+                            &bundle.name,
+                        ),
                     });
                 }
             }
@@ -1305,7 +1403,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         }
 
         if let Err(source) = crate::eval::private_dir(&root.join(LEDGER_DIR)).and_then(|()| {
-            write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&ledger))
+            write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&settled))
         }) {
             // The plan applied but cannot be uninstalled — restore only
             // what this attempt wrote, to the bytes each target held
@@ -1314,7 +1412,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             // restoring a recorded original onto it would roll back a
             // file this run never changed. The pending record stays: it
             // is the crash baseline a retry needs.
-            let unrestored = super::apply::restore_applied(root, &apply);
+            let unrestored = restore_applied_journaled(root, &apply, &mut ledger, &bundle.name);
             return Err(InstallError::Ledger {
                 path: ledger_file,
                 source,
@@ -1457,6 +1555,7 @@ fn attempt_artifacts(
             // record's absent field, which a committed ledger reads as
             // implicit ownership.
             applied: Some(AppliedOwnership::Unknown),
+            prior: None,
         });
     }
     Ok(artifacts)
