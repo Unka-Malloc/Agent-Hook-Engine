@@ -2729,3 +2729,130 @@ fn an_install_beneath_a_search_only_ancestor_initializes() {
     );
     assert!(root.join(".ahe/bundles/first.json").exists());
 }
+
+/// Whether this home's filesystem resolves paths case-insensitively —
+/// the case-rename gate only diverges from the directory scan there.
+#[cfg(unix)]
+fn case_insensitive(home: &TempHome) -> bool {
+    let upper = home.path().join("case-probe.TMP");
+    fs::write(&upper, "x").unwrap();
+    let insensitive = home.path().join("case-probe.tmp").exists();
+    let _ = fs::remove_file(upper);
+    insensitive
+}
+
+#[test]
+#[cfg(unix)]
+fn a_case_renamed_ledger_still_governs_the_reinstall() {
+    // A case-only rename hides a proven ledger from the `.json` scan
+    // filter on a case-insensitive filesystem while the direct path
+    // still resolves to it. Discarding that validated record lets a
+    // "fresh" install record the bundle's own applied bytes as the
+    // pre-install baseline — an uninstall would then keep the hooks it
+    // should remove. The proven record must govern reinstall detection.
+    let home = TempHome::new("case-renamed-ledger");
+    if !case_insensitive(&home) {
+        return;
+    }
+    let mut manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/owned.json"),
+        content: "owned\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+    let ledger = home.path().join(".ahe/bundles/first.json");
+    let baseline = fs::read_to_string(&ledger).unwrap();
+    fs::rename(&ledger, home.path().join(".ahe/bundles/first.JSON")).unwrap();
+
+    let report = install_bundle(home.path(), &manifest)
+        .expect("the proven record still governs the reinstall");
+    assert!(report.reinstalled);
+    assert_eq!(
+        fs::read_to_string(&ledger).unwrap(),
+        baseline,
+        "the first install's baselines survive the case-renamed record"
+    );
+
+    // The recorded absent baseline still lets uninstall remove the file.
+    uninstall_bundle(home.path(), "first").expect("uninstall");
+    assert!(!home.exists("extras/owned.json"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_case_renamed_ledger_still_conflicts_with_a_different_plan() {
+    // The same proven record the scan misses must also speak for
+    // conflict checking: a different plan under this name is the
+    // "installed with different content" refusal, not a clean slate.
+    let home = TempHome::new("case-renamed-conflict");
+    if !case_insensitive(&home) {
+        return;
+    }
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+    fs::rename(
+        home.path().join(".ahe/bundles/first.json"),
+        home.path().join(".ahe/bundles/first.JSON"),
+    )
+    .unwrap();
+
+    let changed = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "b.sh")]);
+    let conflicts = bundle_conflicts(home.path(), &changed).expect("conflicts preview");
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| matches!(c, BundleConflict::AlreadyInstalled { .. })),
+        "{conflicts:?}"
+    );
+    let error = install_bundle(home.path(), &changed)
+        .expect_err("a different plan under the renamed record refuses");
+    assert!(
+        matches!(error, InstallError::Conflicts(ref conflicts)
+            if conflicts.iter().any(|c| matches!(c, BundleConflict::AlreadyInstalled { .. }))),
+        "{error}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_conflicts_preview_reports_an_unprovable_pending_journal() {
+    // A same-name journal the pending scan drops — a non-regular file,
+    // or bytes custody or provenance cannot clear — still blocks the
+    // install, which reads the path directly. The preview must report
+    // that blocker instead of a clean bill.
+    let home = TempHome::new("preview-journal-blocker");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+
+    let pending = home.path().join(".ahe/pending/first.json");
+    fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg("-m")
+        .arg("600")
+        .arg(&pending)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+
+    let conflicts = bundle_conflicts(home.path(), &manifest).expect("conflicts preview");
+    assert!(
+        conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::UntrustedLedger { path, .. } if *path == pending
+        )),
+        "{conflicts:?}"
+    );
+
+    // A readable journal that fails provenance blocks the same way.
+    fs::remove_file(&pending).unwrap();
+    home.write_engine(".ahe/pending/first.json", "not a ledger");
+    let conflicts = bundle_conflicts(home.path(), &manifest).expect("conflicts preview");
+    assert!(
+        conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::UntrustedLedger { path, .. } if *path == pending
+        )),
+        "{conflicts:?}"
+    );
+}

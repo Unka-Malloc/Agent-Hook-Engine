@@ -223,22 +223,60 @@ impl fmt::Display for BundleConflict {
 /// the current files and every installed bundle's ledger, without writing.
 pub fn bundle_conflicts(root: &Path, bundle: &Bundle) -> Result<Vec<BundleConflict>, Vec<String>> {
     let plan = bundle.plan()?;
-    let ledgers =
+    let mut ledgers =
         load_ledgers(root).map_err(|error| vec![format!("cannot read bundle ledgers: {error}")])?;
-    let pending = load_pending_records(root)
+    let mut pending = load_pending_records(root)
         .map_err(|error| vec![format!("cannot read pending bundle records: {error}")])?;
-    let states = prepare_targets(root, &plan);
-    let mut conflicts = conflicts_for(root, bundle, &plan, &ledgers, &pending, &states);
-    // The same-name record gate the install refuses on must show in the
-    // preview too: the ledger scan drops a record custody or provenance
-    // cannot clear, which would otherwise read as "no committed record".
-    if let Some(message) = committed_record_refusal(root, &bundle.name)
+    // The same-name records the install reads directly must show in the
+    // preview too. The scans drop a record custody or provenance cannot
+    // clear — which the install refuses on — and can skip a proven
+    // record whose entry the `.json` filter misses even though the
+    // direct path still resolves to it (a case-only rename on a
+    // case-insensitive filesystem). An unprovable record reports the
+    // same blocker the install enforces; a proven one speaks for
+    // reinstall detection and conflicts like a scanned record does.
+    let mut committed_refusal = None;
+    match committed_record(root, &bundle.name)
         .map_err(|error| vec![format!("cannot read bundle ledgers: {error}")])?
     {
+        CommittedRecord::Refused(message) => committed_refusal = Some(message),
+        CommittedRecord::Proven(mut ledger) => {
+            reconcile_intents(root, &mut ledger);
+            if !ledgers.iter().any(|record| record.name == bundle.name) {
+                ledgers.push(ledger);
+            }
+        }
+        CommittedRecord::Missing => {}
+    }
+    let mut pending_refusal = None;
+    match pending_record_gate(root, &bundle.name)
+        .map_err(|error| vec![format!("cannot read pending bundle records: {error}")])?
+    {
+        PendingRecord::Refused(_, message) => pending_refusal = Some(message),
+        PendingRecord::Proven(mut journal) => {
+            reconcile_intents(root, &mut journal);
+            if !pending.iter().any(|record| record.name == bundle.name) {
+                pending.push(journal);
+            }
+        }
+        PendingRecord::Missing => {}
+    }
+    let states = prepare_targets(root, &plan);
+    let mut conflicts = conflicts_for(root, bundle, &plan, &ledgers, &pending, &states);
+    if let Some(message) = committed_refusal {
         conflicts.insert(
             0,
             BundleConflict::UntrustedLedger {
                 path: ledger_path(root, &bundle.name),
+                message,
+            },
+        );
+    }
+    if let Some(message) = pending_refusal {
+        conflicts.insert(
+            0,
+            BundleConflict::UntrustedLedger {
+                path: root.join(pending_relative(&bundle.name)),
                 message,
             },
         );
@@ -810,24 +848,36 @@ fn load_ledgers(root: &Path) -> io::Result<Vec<Ledger>> {
     load_records(root, LEDGER_DIR)
 }
 
-/// Why replacing the committed record filed under `name` must refuse,
-/// or `None` when no unprovable record is parked there. `load_ledgers`
-/// drops records custody or provenance cannot clear — the right call
-/// for a foreign bundle's file — but a record parked under *this* name
-/// is not "absent": a fresh install would overwrite it, trading the
-/// only rollback baseline an uninstall could use for bytes the bundle
-/// itself wrote. `Some(message)` means the record exists and cannot be
-/// proven — the install refuses before the journal or any artifact is
-/// touched.
-fn committed_record_refusal(root: &Path, name: &str) -> io::Result<Option<String>> {
+/// The direct read of the committed record filed under `name`.
+/// `load_ledgers` drops records custody or provenance cannot clear —
+/// the right call for a foreign bundle's file — but a record parked
+/// under *this* name is not "absent": a fresh install would overwrite
+/// it, trading the only rollback baseline an uninstall could use for
+/// bytes the bundle itself wrote. The scan can also skip a proven
+/// record whose entry the `.json` filter misses while the direct path
+/// still resolves to it — a case-only rename on a case-insensitive
+/// filesystem — so what the gate proves must speak for reinstall
+/// detection and conflicts, not just for refusal.
+enum CommittedRecord {
+    /// No record at this bundle's ledger path.
+    Missing,
+    /// The record passed custody and provenance — the same standing a
+    /// scanned ledger has, including scans its entry was dropped from.
+    Proven(Ledger),
+    /// A record exists but cannot be proven — the install refuses
+    /// before the journal or any artifact is touched.
+    Refused(String),
+}
+
+fn committed_record(root: &Path, name: &str) -> io::Result<CommittedRecord> {
     match read_ledger_record(root, &ledger_relative(name))? {
-        LedgerRead::Missing => Ok(None),
-        LedgerRead::Untrusted => Ok(Some(
+        LedgerRead::Missing => Ok(CommittedRecord::Missing),
+        LedgerRead::Untrusted => Ok(CommittedRecord::Refused(
             "ledger record is not an owner-only engine file".to_owned(),
         )),
         LedgerRead::Trusted(text) => match parse_ledger(&text, name) {
-            Ok(_) => Ok(None),
-            Err(message) => Ok(Some(message)),
+            Ok(ledger) => Ok(CommittedRecord::Proven(ledger)),
+            Err(message) => Ok(CommittedRecord::Refused(message)),
         },
     }
 }
@@ -1205,45 +1255,46 @@ fn parse_ledger(text: &str, name: &str) -> Result<Ledger, String> {
     Ok(ledger)
 }
 
-/// A pending record left by an install that never committed — the crash
-/// baseline a retry resumes from and an uninstall can still undo. Same
-/// provenance contract as a committed ledger.
-fn load_pending_raw(root: &Path, name: &str) -> io::Result<Option<Ledger>> {
-    let relative = pending_relative(name);
-    let text = match read_ledger_record(root, &relative)? {
-        LedgerRead::Missing => return Ok(None),
-        LedgerRead::Trusted(text) => text,
-        LedgerRead::Untrusted => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "pending bundle record {} is not an owner-only engine file",
-                    relative.display()
-                ),
-            ))
-        }
-    };
-    parse_ledger(&text, name)
-        .map_err(|message| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("pending bundle record {}: {message}", relative.display()),
-            )
-        })
-        .map(|mut ledger| {
-            reconcile_intents(root, &mut ledger);
-            Some(ledger)
-        })
+/// The direct read of the pending journal filed under `name` — the
+/// read-only validation the install refuses on and the preview reports.
+/// The pending scan drops records custody or provenance cannot clear,
+/// but a journal parked under *this* name is not absent: the install
+/// reads it directly and refuses, so both consumers share this gate —
+/// `Proven` journals reconcile and speak like scanned records,
+/// `Refused` carries the error kind the install surfaces and the
+/// message the preview reports.
+enum PendingRecord {
+    /// No journal at this bundle's pending path.
+    Missing,
+    /// The journal passed custody and provenance — its marks still need
+    /// reconcile before it can speak for an attempt.
+    Proven(Ledger),
+    /// A journal exists but cannot be proven — a record a wider
+    /// audience could have written or replaced, or bytes that fail
+    /// provenance. The error kind preserves the install's refusal
+    /// surface; the message describes the blocker.
+    Refused(io::ErrorKind, String),
 }
 
-/// A pending record's marks must be reconciled wherever it is consumed —
-/// the journal merge reads proof, not raw marks.
-fn load_pending(root: &Path, name: &str) -> io::Result<Option<Ledger>> {
-    let ledger = load_pending_raw(root, name)?;
-    Ok(ledger.map(|mut ledger| {
-        reconcile_intents(root, &mut ledger);
-        ledger
-    }))
+fn pending_record_gate(root: &Path, name: &str) -> io::Result<PendingRecord> {
+    let relative = pending_relative(name);
+    match read_ledger_record(root, &relative)? {
+        LedgerRead::Missing => Ok(PendingRecord::Missing),
+        LedgerRead::Untrusted => Ok(PendingRecord::Refused(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "pending bundle record {} is not an owner-only engine file",
+                relative.display()
+            ),
+        )),
+        LedgerRead::Trusted(text) => match parse_ledger(&text, name) {
+            Ok(ledger) => Ok(PendingRecord::Proven(ledger)),
+            Err(message) => Ok(PendingRecord::Refused(
+                io::ErrorKind::InvalidData,
+                format!("pending bundle record {}: {message}", relative.display()),
+            )),
+        },
+    }
 }
 
 // ------------------------------- install ----------------------------------
@@ -1399,7 +1450,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
     // baseline itself and stays resumable across retries.
     let mut parked_here = false;
     loop {
-        let ledgers = load_ledgers(root).map_err(|source| InstallError::Ledger {
+        let mut ledgers = load_ledgers(root).map_err(|source| InstallError::Ledger {
             path: root.join(LEDGER_DIR),
             source,
             unrestored: Vec::new(),
@@ -1409,32 +1460,42 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         // it, and installing a fresh ledger over it would trade the only
         // rollback baseline an uninstall could use for bytes the bundle
         // itself wrote. Refuse the replacement before preparing the
-        // journal or touching any artifact.
-        if let Some(message) =
-            committed_record_refusal(root, &bundle.name).map_err(|source| InstallError::Ledger {
-                path: ledger_path(root, &bundle.name),
-                source,
-                unrestored: Vec::new(),
-            })?
-        {
-            return Err(InstallError::Conflicts(vec![
-                BundleConflict::UntrustedLedger {
-                    path: ledger_path(root, &bundle.name),
-                    message,
-                },
-            ]));
+        // journal or touching any artifact. A proven record the scan
+        // skipped still speaks: the `.json` filter misses a case-only
+        // rename on a case-insensitive filesystem while the direct path
+        // resolves to it, and its baselines must govern reinstall
+        // detection and conflicts instead of a fresh record claiming
+        // the bundle's own applied bytes as originals.
+        match committed_record(root, &bundle.name).map_err(|source| InstallError::Ledger {
+            path: ledger_path(root, &bundle.name),
+            source,
+            unrestored: Vec::new(),
+        })? {
+            CommittedRecord::Refused(message) => {
+                return Err(InstallError::Conflicts(vec![
+                    BundleConflict::UntrustedLedger {
+                        path: ledger_path(root, &bundle.name),
+                        message,
+                    },
+                ]));
+            }
+            CommittedRecord::Proven(mut ledger) => {
+                reconcile_intents(root, &mut ledger);
+                if !ledgers.iter().any(|record| record.name == bundle.name) {
+                    ledgers.push(ledger);
+                }
+            }
+            CommittedRecord::Missing => {}
         }
         // Under the install lock the resolution is persisted: a pending
         // mark reconciled `Unwritten` cannot resurrect later as
         // `Written` when a peer's install re-creates the recorded bytes.
-        let pending_records =
+        let mut pending_records =
             load_pending_records_persisting(root).map_err(|source| InstallError::Ledger {
                 path: root.join(PENDING_DIR),
                 source,
                 unrestored: Vec::new(),
             })?;
-        let states = prepare_targets(root, &plan);
-        let conflicts = conflicts_for(root, bundle, &plan, &ledgers, &pending_records, &states);
 
         // A pending record survives an interrupted install. Same fingerprint
         // means a retry of the same plan — its recorded originals are the
@@ -1442,11 +1503,35 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         // drift has since superseded its snapshot and it is re-registered
         // below rather than resumed. A different pending plan under this
         // name is the same "installed with different content" conflict a
-        // committed ledger is.
-        let pending = load_pending(root, &bundle.name).map_err(|source| InstallError::Read {
-            path: root.join(pending_relative(&bundle.name)),
-            source,
-        })?;
+        // committed ledger is. The same-name journal is the direct read
+        // the preview shares: a journal the pending scan dropped still
+        // reaches the conflict pass here, and one custody or provenance
+        // cannot clear refuses the install it would block.
+        let pending =
+            match pending_record_gate(root, &bundle.name).map_err(|source| InstallError::Read {
+                path: root.join(pending_relative(&bundle.name)),
+                source,
+            })? {
+                PendingRecord::Refused(kind, message) => {
+                    return Err(InstallError::Read {
+                        path: root.join(pending_relative(&bundle.name)),
+                        source: io::Error::new(kind, message),
+                    });
+                }
+                PendingRecord::Proven(mut journal) => {
+                    reconcile_intents(root, &mut journal);
+                    if !pending_records
+                        .iter()
+                        .any(|record| record.name == bundle.name)
+                    {
+                        pending_records.push(journal.clone());
+                    }
+                    Some(journal)
+                }
+                PendingRecord::Missing => None,
+            };
+        let states = prepare_targets(root, &plan);
+        let conflicts = conflicts_for(root, bundle, &plan, &ledgers, &pending_records, &states);
         let resume = match &pending {
             Some(pending) if pending.fingerprint() == fingerprint => !parked_here,
             // A different pending plan already surfaced as
