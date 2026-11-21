@@ -2340,3 +2340,177 @@ fn an_unreadable_target_keeps_the_revert_mark_parked() {
     .unwrap();
     install_bundle(home.path(), &peer).expect("a completed revert claims nothing");
 }
+
+#[test]
+#[cfg(unix)]
+fn an_unresolved_journal_mark_refuses_uninstall_until_it_reads() {
+    // A pending journal whose mark cannot reconcile — the target will
+    // not read — is evidence the merge cannot prove or disprove. The
+    // uninstall must refuse rather than restore on the committed record
+    // alone and delete the journal: a retry resolves the mark once the
+    // target reads again.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("unresolved-journal");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+
+    // An interrupted reinstall parked a journal holding an `intent`
+    // mark — the write intent was persisted, its outcome never was.
+    let committed = home.path().join(".ahe/bundles/first.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    let artifact_path = record["artifacts"][0]["path"].as_str().unwrap().to_owned();
+    record["artifacts"][0]["applied"] = serde_json::json!("intent");
+    record["artifacts"][0]["written"] = serde_json::json!("intent-write");
+    home.write_engine(
+        ".ahe/pending/first.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+
+    // While the mark's target cannot be read the journal cannot be
+    // resolved — uninstall refuses and keeps every record.
+    fs::set_permissions(
+        home.path().join(&artifact_path),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let error = uninstall_bundle(home.path(), "first")
+        .expect_err("an unresolved journal mark must refuse the uninstall");
+    assert!(matches!(error, UninstallError::Restore { .. }), "{error}");
+    assert!(home.exists(".ahe/bundles/first.json"));
+    assert!(home.exists(".ahe/pending/first.json"));
+
+    // Readable again, the mark resolves — the intent never landed —
+    // and the uninstall finishes against all the evidence.
+    fs::set_permissions(
+        home.path().join(&artifact_path),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    uninstall_bundle(home.path(), "first").expect("retry uninstalls once the mark resolves");
+    assert!(!home.exists(".ahe/bundles/first.json"));
+    assert!(!home.exists(".ahe/pending/first.json"));
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unresolved_pending_record_refuses_uninstall_until_it_reads() {
+    // The same rule when the pending record is the only record: a
+    // parked mark is proof the restore cannot evaluate, so the
+    // uninstall refuses rather than acting on a partial picture and
+    // clearing the record.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("unresolved-pending");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+
+    // Move the committed ledger into the pending slot with a parked
+    // `intent` mark — an install that never committed.
+    let committed = home.path().join(".ahe/bundles/first.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::remove_file(&committed).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    let artifact_path = record["artifacts"][0]["path"].as_str().unwrap().to_owned();
+    record["artifacts"][0]["applied"] = serde_json::json!("intent");
+    record["artifacts"][0]["written"] = serde_json::json!("intent-write");
+    home.write_engine(
+        ".ahe/pending/first.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+
+    fs::set_permissions(
+        home.path().join(&artifact_path),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let error = uninstall_bundle(home.path(), "first")
+        .expect_err("an unresolved pending mark must refuse the uninstall");
+    assert!(matches!(error, UninstallError::Restore { .. }), "{error}");
+    assert!(home.exists(".ahe/pending/first.json"));
+
+    fs::set_permissions(
+        home.path().join(&artifact_path),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    uninstall_bundle(home.path(), "first").expect("retry uninstalls once the mark resolves");
+    assert!(!home.exists(".ahe/pending/first.json"));
+}
+
+#[test]
+fn a_revert_mark_on_a_gone_target_resolves() {
+    // A parked `reverting` mark whose target is gone — directory and
+    // all — still resolves: absence is the completed revert's outcome,
+    // and there is no directory entry left to confirm. The claim must
+    // not wedge the path against a peer.
+    let home = TempHome::new("reverting-gone-dir");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+
+    // Park the ledger as a pending journal mid-revert, then drop the
+    // whole target directory.
+    let committed = home.path().join(".ahe/bundles/first.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::remove_file(&committed).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    record["artifacts"][0]["applied"] = serde_json::json!("reverting");
+    home.write_engine(
+        ".ahe/pending/first.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    fs::remove_dir_all(home.path().join(".claude")).unwrap();
+
+    let peer = bundle("second", &["claude"], vec![hook(HookEvent::Stop, "b.sh")]);
+    install_bundle(home.path(), &peer)
+        .expect("a gone target resolves the mark — nothing to confirm");
+    assert!(home.exists(".ahe/bundles/second.json"));
+}
+
+#[test]
+fn a_reinstall_drops_the_journal_only_after_the_record_is_confirmed() {
+    // A stray journal beside an equal committed ledger is the previous
+    // commit's crash window: the reinstall confirms the ledger's entry
+    // before the journal may go, then reports idempotent success with
+    // the record intact.
+    let home = TempHome::new("reinstall-journal-confirm");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+    let committed = home.path().join(".ahe/bundles/first.json");
+    let record = fs::read_to_string(&committed).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    home.write_engine(".ahe/pending/first.json", &record);
+
+    let report = install_bundle(home.path(), &manifest).expect("idempotent reinstall");
+    assert!(report.reinstalled);
+    assert!(home.exists(".ahe/bundles/first.json"));
+    assert!(
+        !home.exists(".ahe/pending/first.json"),
+        "the journal goes only once the ledger entry is confirmed"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_install_beneath_a_search_only_ancestor_initializes() {
+    // Directory confirmation covers entries the engine could have
+    // created — an ancestor granting traversal without directory
+    // listing is outside that reach and must not refuse the install.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("search-only-ancestor");
+    let gate = home.path().join("gate");
+    let root = gate.join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o111)).unwrap();
+
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    let result = install_bundle(&root, &manifest);
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        result.is_ok(),
+        "install beneath a search-only ancestor: {result:?}"
+    );
+    assert!(root.join(".ahe/bundles/first.json").exists());
+}

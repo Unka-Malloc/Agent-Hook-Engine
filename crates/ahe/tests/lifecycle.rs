@@ -321,3 +321,22 @@ fn bundle_install_and_uninstall_cover_spec_artifacts() {
     // A second uninstall is a no-op.
     uninstall_bundle(home.path(), "kit").expect("uninstall again");
 }
+
+#[test]
+#[cfg(unix)]
+fn state_save_beneath_a_search_only_ancestor_initializes() {
+    // Directory confirmation covers entries the engine could have
+    // created — a state directory beneath an ancestor granting
+    // traversal without directory listing must still initialize.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("state-search-only");
+    let gate = home.path().join("gate");
+    let dir = gate.join("state");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o111)).unwrap();
+
+    let result = ahe::eval::State::default().save(&dir, "s1");
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o700)).unwrap();
+    result.expect("state save beneath a search-only ancestor");
+    assert!(ahe::eval::State::path_in(&dir, "s1").exists());
+}

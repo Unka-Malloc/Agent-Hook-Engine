@@ -876,7 +876,6 @@ fn reconcile_intents(root: &Path, ledger: &mut Ledger) -> bool {
                 // until a readable target resolves it.
                 continue;
             };
-            changed = true;
             let still_written = artifact
                 .written
                 .as_deref()
@@ -890,11 +889,22 @@ fn reconcile_intents(root: &Path, ledger: &mut Ledger) -> bool {
                     || matches!(artifact.mode, WriteMode::Create)
             };
             if reverted {
+                // Baseline-or-absent bytes are only *visible*: the
+                // revert's rename or unlink may have landed without its
+                // directory entry confirmed, and a crash can still
+                // bring the recorded write back. The claim clears only
+                // after the target's directory syncs — while it cannot,
+                // the mark stays parked, still claiming the path
+                // against overlapping writes.
+                if sync_parent_confined(root, Path::new(&artifact.path)).is_err() {
+                    continue;
+                }
                 revert_record(artifact);
             } else {
                 artifact.applied = Some(AppliedOwnership::Written);
                 artifact.revert_baseline = None;
             }
+            changed = true;
             continue;
         }
         if artifact.applied != Some(AppliedOwnership::Intent) {
@@ -1621,6 +1631,21 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                         });
                     }
                 }
+            } else if pending.is_some() {
+                // The visible record already matches the settled one, so
+                // the commit is skipped — but a parked journal means an
+                // earlier commit's rename may have landed while its
+                // directory entry never confirmed, and the journal is
+                // the only durable recovery record until it does. Confirm
+                // the ledger's entry before the journal may go: a crash
+                // between them must not take the only record.
+                sync_parent_confined(root, &ledger_relative(&bundle.name)).map_err(|source| {
+                    InstallError::Ledger {
+                        path: ledger_file.clone(),
+                        source,
+                        unrestored: Vec::new(),
+                    }
+                })?;
             }
             // A stray pending record means a previous commit crashed after
             // writing the ledger — clean it up and report idempotent success.
@@ -1963,6 +1988,18 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
                 })
             }
             LedgerRead::Missing => {
+                // The committed record reads as absent — possibly a
+                // landed unlink whose directory sync never confirmed.
+                // Confirm the ledger directory before the pending
+                // record uninstalls in its place.
+                sync_parent_confined(root, &ledger_relative(name)).map_err(|source| {
+                    UninstallError::Restore {
+                        failures: vec![format!(
+                            "cannot confirm absence of ledger {}: {source}",
+                            ledger_file.display()
+                        )],
+                    }
+                })?;
                 let pending =
                     read_ledger_record(root, &pending_relative(name)).map_err(|source| {
                         UninstallError::LedgerRead {
@@ -1981,6 +2018,22 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
                         })
                     }
                     LedgerRead::Missing => {
+                        // Both records read as absent — the same picture
+                        // a landed unlink whose directory sync never
+                        // confirmed leaves, and a crash can still
+                        // resurrect the record behind a successful
+                        // report. Confirm each record directory before
+                        // the empty report may stand.
+                        for relative in [ledger_relative(name), pending_relative(name)] {
+                            sync_parent_confined(root, &relative).map_err(|source| {
+                                UninstallError::Restore {
+                                    failures: vec![format!(
+                                        "cannot confirm record removal {}: {source}",
+                                        root.join(&relative).display()
+                                    )],
+                                }
+                            })?;
+                        }
                         release_install_lock(root, install_lock);
                         return Ok(UninstallReport::default());
                     }
@@ -2001,12 +2054,32 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
     }
     let mut ledger = ledger;
     reconcile_intents(root, &mut ledger);
+    // A mark reconcile could not settle — a target that still will not
+    // read leaves `intent`/`reverting` parked — proves nothing either
+    // way. Restoring on the partial answer could drop evidence the
+    // record still holds, so refuse while any mark stays unresolved; a
+    // retry settles it once the target reads.
+    if let Some(blocked) = ledger.artifacts.iter().find(|artifact| {
+        matches!(
+            artifact.applied,
+            Some(AppliedOwnership::Intent) | Some(AppliedOwnership::Reverting)
+        )
+    }) {
+        return Err(UninstallError::Restore {
+            failures: vec![format!(
+                "{}: evidence for {} is unresolved — retry once the target reads",
+                record_file.display(),
+                blocked.path
+            )],
+        });
+    }
     // The committed record won the lookup, but an interrupted reinstall
     // may have parked a journal proving writes the committed record
     // never recorded — its marks reconcile the same way a resume does.
-    // A journal that cannot be read must fail closed: merging on the
-    // committed record alone would drop evidence the journal may
-    // still hold.
+    // A journal that cannot be read, parsed or proven must fail closed:
+    // merging on the committed record alone would drop evidence the
+    // journal may still hold, and the restore loop could still succeed
+    // and delete it.
     if record_relative == ledger_relative(name) {
         match read_ledger_record(root, &pending_relative(name)).map_err(|source| {
             UninstallError::LedgerRead {
@@ -2015,12 +2088,41 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
             }
         })? {
             LedgerRead::Trusted(text) => {
-                if let Ok(mut journal) = serde_json::from_str::<Ledger>(&text) {
-                    if journal.schema == LEDGER_SCHEMA {
-                        reconcile_intents(root, &mut journal);
-                        merge_pending_evidence(&mut ledger, &journal);
-                    }
+                let mut journal: Ledger =
+                    serde_json::from_str(&text).map_err(|error| UninstallError::LedgerParse {
+                        path: pending_file.clone(),
+                        message: error.to_string(),
+                    })?;
+                if journal.schema != LEDGER_SCHEMA {
+                    return Err(UninstallError::LedgerParse {
+                        path: pending_file.clone(),
+                        message: format!("unrecognized ledger schema {:?}", journal.schema),
+                    });
                 }
+                // A journal filed under this name must speak for it —
+                // the same provenance gate the committed record passes.
+                journal
+                    .verify(name)
+                    .map_err(|message| UninstallError::UntrustedLedger {
+                        path: pending_file.clone(),
+                        message,
+                    })?;
+                reconcile_intents(root, &mut journal);
+                if let Some(blocked) = journal.artifacts.iter().find(|artifact| {
+                    matches!(
+                        artifact.applied,
+                        Some(AppliedOwnership::Intent) | Some(AppliedOwnership::Reverting)
+                    )
+                }) {
+                    return Err(UninstallError::Restore {
+                        failures: vec![format!(
+                            "{}: journal evidence for {} is unresolved — retry once the target reads",
+                            pending_file.display(),
+                            blocked.path
+                        )],
+                    });
+                }
+                merge_pending_evidence(&mut ledger, &journal);
             }
             LedgerRead::Untrusted | LedgerRead::Missing => {}
         }
@@ -2073,7 +2175,32 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
 
     match remove_confined(root, &record_relative) {
         Ok(()) => report.ledger_removed = true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        // The unlink landed; only its directory entry went unconfirmed.
+        // Confirm it before the report may stand — a crash can
+        // resurrect the ledger after a successful uninstall.
+        Err(error) if mutated_but_unconfirmed(&error) => {
+            sync_parent_confined(root, &record_relative).map_err(|source| {
+                UninstallError::Restore {
+                    failures: vec![format!(
+                        "cannot confirm removal of ledger {}: {source}",
+                        record_file.display()
+                    )],
+                }
+            })?;
+            report.ledger_removed = true;
+        }
+        // Already gone — possibly by an unlink whose entry was never
+        // confirmed; the visible absence must be durable the same way.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            sync_parent_confined(root, &record_relative).map_err(|source| {
+                UninstallError::Restore {
+                    failures: vec![format!(
+                        "cannot confirm absence of ledger {}: {source}",
+                        record_file.display()
+                    )],
+                }
+            })?;
+        }
         Err(source) => {
             return Err(UninstallError::Restore {
                 failures: vec![format!(
@@ -2083,8 +2210,42 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
             });
         }
     }
-    // A crash between commit and pending removal can leave both — clean up.
-    let _ = remove_confined(root, &pending_relative(name));
+    // A crash between commit and pending removal can leave both — clean
+    // up. The pending record claims paths the same way the ledger did:
+    // a landed unlink needs its entry confirmed, and a record that
+    // survives for any other reason fails the report rather than being
+    // dropped while a success is claimed.
+    match remove_confined(root, &pending_relative(name)) {
+        Ok(()) => {}
+        Err(error) if mutated_but_unconfirmed(&error) => {
+            sync_parent_confined(root, &pending_relative(name)).map_err(|source| {
+                UninstallError::Restore {
+                    failures: vec![format!(
+                        "cannot confirm removal of pending record {}: {source}",
+                        pending_file.display()
+                    )],
+                }
+            })?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            sync_parent_confined(root, &pending_relative(name)).map_err(|source| {
+                UninstallError::Restore {
+                    failures: vec![format!(
+                        "cannot confirm absence of pending record {}: {source}",
+                        pending_file.display()
+                    )],
+                }
+            })?;
+        }
+        Err(source) => {
+            return Err(UninstallError::Restore {
+                failures: vec![format!(
+                    "cannot remove pending record {}: {source}",
+                    pending_file.display()
+                )],
+            });
+        }
+    }
     // Leave no empty state directories behind — anchored `remove_dir`
     // succeeds only when the directory is already empty.
     let _ = remove_dir_confined(root, Path::new(LEDGER_DIR));

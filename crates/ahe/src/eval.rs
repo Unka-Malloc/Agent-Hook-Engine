@@ -326,25 +326,53 @@ pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        // Which directory entries could this call have created? Only
+        // the tail missing beneath the deepest established ancestor —
+        // the path above that belongs to the caller, whose entries are
+        // not the engine's to confirm and which may grant traversal
+        // without directory listing: opening it for a sync would refuse
+        // a layout that works. The empty tail of a relative path is the
+        // process's own cwd — the topmost component's parent.
+        let mut established = None;
+        if std::fs::symlink_metadata(dir).is_err() {
+            for ancestor in dir.ancestors().skip(1) {
+                let ancestor = if ancestor.as_os_str().is_empty() {
+                    std::path::Path::new(".")
+                } else {
+                    ancestor
+                };
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(_) => {
+                        established = Some(ancestor.to_path_buf());
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
-        // Confirm every entry in the chain, not only the entries this
-        // call created: a directory left visible by an earlier call
-        // whose parent sync failed is indistinguishable from a
-        // long-existing one, and a crash can still lose it — with the
-        // contents a retry then relied on. Syncing each ancestor
-        // confirms the child entry inside it, so the whole path is
-        // durable before it is used. The empty tail of a relative path
-        // is the process's own cwd — the topmost component's parent.
-        for ancestor in dir.ancestors().skip(1) {
-            let ancestor = if ancestor.as_os_str().is_empty() {
-                std::path::Path::new(".")
-            } else {
-                ancestor
-            };
-            std::fs::File::open(ancestor)?.sync_all()?;
+        // Confirm the entry of every created component — each fsync
+        // confirms the child entry inside it — ending at the deepest
+        // established ancestor, which confirms the topmost created
+        // entry. A directory left visible by a failed earlier sync is
+        // confirmed durable when it sits inside the created range,
+        // rather than being treated as established.
+        if established.is_some() {
+            for ancestor in dir.ancestors().skip(1) {
+                let ancestor = if ancestor.as_os_str().is_empty() {
+                    std::path::Path::new(".")
+                } else {
+                    ancestor
+                };
+                std::fs::File::open(ancestor)?.sync_all()?;
+                if established.as_deref() == Some(ancestor) {
+                    break;
+                }
+            }
         }
         let meta = std::fs::symlink_metadata(dir)?;
         if !meta.is_dir() || meta.file_type().is_symlink() {
