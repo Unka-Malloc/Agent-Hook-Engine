@@ -670,7 +670,11 @@ fn token_dir(state_dir: &Path, session: &str) -> PathBuf {
 fn request_id(claimed: Option<&Path>, session: &str, spec: &Spec) -> String {
     claimed
         .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .map(|base| format!("{}-{}", eval::encode_component(session), base))
+        // `:` cannot appear in an encoded component or a token basename —
+        // the session⊕slot tuple stays injective (`s-a` + `s-b-x` and
+        // `s-a-s-b` + `s-x` can never share an id) while a retried
+        // dispatch re-claims the same slot and reuses the id.
+        .map(|base| format!("{}:{}", eval::encode_component(session), base))
         .unwrap_or_else(|| format!("{}-{}", token_base(spec), claim_identity()))
 }
 
@@ -908,8 +912,11 @@ fn claim_guard(
             // the full key and chains on a foreign occupant.
             let typed = key.to_string();
             let encoded = eval::encode_component(&typed);
-            if encoded.len() <= 200 {
-                let name = format!("{base}-{encoded}.once");
+            let name = format!("{base}-{encoded}.once");
+            // The injective name wins whenever the whole filename fits a
+            // 255-byte component — the encoder bounds its own output, not
+            // the join, so a long binding plus any key can still overflow.
+            if name.len() <= 255 {
                 let identity = claim_identity();
                 return match claim_token(dir, &name, None, &identity)? {
                     Claim::Claimed(path) => Ok(GuardClaim::Claimed(path, identity)),
@@ -925,8 +932,15 @@ fn claim_guard(
                 } else {
                     format!("-{chain}")
                 };
+                // Bound the complete filename: the readable head is
+                // commentary, uniqueness comes from the key length, the
+                // digest and the chain slot, and the token body records
+                // the full typed key for the collision check.
+                let head_len = 255usize
+                    .saturating_sub(3 + typed.len().to_string().len() + 32 + suffix.len() + 5);
                 let name = format!(
-                    "{base}-k{}-{:032x}{suffix}.once",
+                    "{}-k{}-{:032x}{suffix}.once",
+                    &base[..base.len().min(head_len)],
                     typed.len(),
                     fnv1a_128(typed.as_bytes())
                 );
@@ -2848,6 +2862,50 @@ mod tests {
         );
         let body = std::fs::read_to_string(&marker).expect("marker");
         assert_eq!(body.lines().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn once_per_token_stays_within_the_component_limit() {
+        // A long binding name plus a long key can exceed a filesystem's
+        // 255-byte component limit if the complete join rides the
+        // filename — the digest fallback must bound it and still
+        // distinguish keys.
+        let dir = std::env::temp_dir().join(format!("ahe-long-token-{}", std::process::id()));
+        let marker = dir.join("marker");
+        let long_name = "b".repeat(180);
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                guard: Guard::OncePer {
+                    key: Expr::Payload {
+                        path: "k".to_owned(),
+                    },
+                },
+                ..binding(
+                    &long_name,
+                    HookEvent::Stop,
+                    Reaction::Command {
+                        command: format!("echo x >> {}", marker.display()),
+                    },
+                )
+            },
+        };
+        let payload = json!({"k": "k".repeat(120)});
+        assert!(
+            fire(&spec, &payload, "s1", None).fired,
+            "an overlong token name must claim through the digest slot"
+        );
+        let tokens = token_dir(&dir, "s1");
+        for entry in std::fs::read_dir(&tokens).expect("token dir") {
+            let name = entry.unwrap().file_name();
+            assert!(name.len() <= 255, "token name {} exceeds 255", name.len());
+        }
+        let body = std::fs::read_to_string(&marker).expect("marker");
+        assert_eq!(body.lines().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -835,26 +835,116 @@ const COMMAND_CODE_SHEET: HarnessSheet = HarnessSheet {
 // GitHub Copilot — versioned flat bundles under `~/.copilot/hooks`, one
 // command entry per event (GitHub Copilot hooks reference, reviewed
 // 2026-11-18). camelCase event keys select the camelCase payload format,
-// whose documented common field is `hookEventName`; fields beyond that
-// are unprobed, so the sheet claims none.
+// whose documented envelope is `sessionId`, `timestamp` and `cwd`
+// (`hook_event_name` exists only in the PascalCase variant). Event rows
+// record the fields the reference documents for that event.
 const COPILOT_SHEET: HarnessSheet = HarnessSheet {
     harness: "copilot",
     source: "GitHub Copilot hooks reference — ~/.copilot/hooks/*.json flat bundles",
     reviewed: "2026-11-18",
     key_owner: KeyOwner::Installation,
-    envelope: &["hookEventName"],
+    envelope: &["sessionId", "timestamp", "cwd"],
     events: &[
-        ev!(SessionStart, "sessionStart", ["hookEventName"]),
-        ev!(SessionEnd, "sessionEnd", ["hookEventName"]),
-        ev!(UserPromptSubmit, "userPromptSubmitted", ["hookEventName"]),
-        ev!(PreToolUse, "preToolUse", ["hookEventName"]),
-        ev!(PostToolUse, "postToolUse", ["hookEventName"]),
-        ev!(Stop, "agentStop", ["hookEventName"]),
-        ev!(SubagentStart, "subagentStart", ["hookEventName"]),
-        ev!(SubagentStop, "subagentStop", ["hookEventName"]),
-        ev!(PermissionRequest, "permissionRequest", ["hookEventName"]),
-        ev!(Notification, "notification", ["hookEventName"]),
-        ev!(PreCompaction, "preCompact", ["hookEventName"]),
+        ev!(
+            SessionStart,
+            "sessionStart",
+            ["sessionId", "timestamp", "cwd", "source", "initialPrompt"]
+        ),
+        ev!(
+            SessionEnd,
+            "sessionEnd",
+            ["sessionId", "timestamp", "cwd", "reason"]
+        ),
+        ev!(
+            UserPromptSubmit,
+            "userPromptSubmitted",
+            ["sessionId", "timestamp", "cwd", "prompt"]
+        ),
+        ev!(
+            PreToolUse,
+            "preToolUse",
+            ["sessionId", "timestamp", "cwd", "toolName", "toolArgs"]
+        ),
+        ev!(
+            PostToolUse,
+            "postToolUse",
+            [
+                "sessionId",
+                "timestamp",
+                "cwd",
+                "toolName",
+                "toolArgs",
+                "toolResult"
+            ]
+        ),
+        ev!(
+            Stop,
+            "agentStop",
+            [
+                "sessionId",
+                "timestamp",
+                "cwd",
+                "transcriptPath",
+                "stopReason"
+            ]
+        ),
+        ev!(
+            SubagentStart,
+            "subagentStart",
+            [
+                "sessionId",
+                "timestamp",
+                "cwd",
+                "transcriptPath",
+                "agentName",
+                "agentDisplayName",
+                "agentDescription"
+            ]
+        ),
+        ev!(
+            SubagentStop,
+            "subagentStop",
+            [
+                "sessionId",
+                "timestamp",
+                "cwd",
+                "transcriptPath",
+                "agentId",
+                "agentType",
+                "agentName",
+                "response",
+                "stopReason"
+            ]
+        ),
+        ev!(
+            PermissionRequest,
+            "permissionRequest",
+            ["sessionId", "timestamp", "cwd", "toolName", "toolArgs"]
+        ),
+        ev!(
+            Notification,
+            "notification",
+            [
+                "sessionId",
+                "timestamp",
+                "cwd",
+                "message",
+                "title",
+                "notification_type"
+            ]
+        ),
+        ev!(
+            PreCompaction,
+            "preCompact",
+            [
+                "sessionId",
+                "timestamp",
+                "cwd",
+                "transcriptPath",
+                "trigger",
+                "customInstructions"
+            ]
+        ),
     ],
     caps_fields: &[],
     renamed: &[],

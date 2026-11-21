@@ -220,16 +220,27 @@ The store entries `lifecycle::plan`/`lifecycle::bundle` install invoke one
 shim subcommand per delivered event:
 
 ```sh
-ahe fire --binding "$HOME/.ahe/lifecycle/<set>-<harness>-<name>.json" \
+ahe fire --binding "$HOME/.ahe/lifecycle/<encoded>.json" \
     [--session ID] [--state-dir DIR] < event.json
 ```
+
+Spec filenames, token names and counter keys are encoded components:
+`ahe::eval::encode_component` joins `set`, `harness` and `name` with a
+NUL separator and percent-encodes the result (`s-<pct-encoded>`), so
+`ops/claude/receipt` lands as `s-ops%00claude%00receipt.json` and no two
+distinct triples can collide or exceed a filesystem component limit —
+overlong or ambiguous inputs take a digest-tagged form instead of a
+raw-name join. The state counters carry the same encoding
+(`lifecycle.<encoded>.seen` / `lifecycle.<encoded>.fired`).
+
+
 
 The spec (`ahe.lifecycle.v1`) records the binding and the install-time
 context — harness (prompt reactions lower through `emit` at fire time)
 and state directory (`~`/`$HOME` prefixes expand). One invocation:
 
 1. loads the session `State` shared with `ahe run` and increments the
-   binding's `lifecycle.<set>.<name>.seen` counter;
+   binding's `lifecycle.<encoded>.seen` counter;
 2. evaluates the optional `condition` — a DSL `Expr` over payload + state,
    so conditions gate on increments (seen/fired counters, checkpoints)
    without a new mechanism;
@@ -241,7 +252,7 @@ and state directory (`~`/`$HOME` prefixes expand). One invocation:
    the payload on stdin and its stdout passes through as the contract,
    `prompt` emits the inject contract, `rpc`/`http` POST the declared
    payload via `curl`;
-5. increments `lifecycle.<set>.<name>.fired`, stamps the `last` checkpoint
+5. increments `lifecycle.<encoded>.fired`, stamps the `last` checkpoint
    and saves state.
 
 An unreadable/unparseable spec or a foreign schema exits **2**; a guarded,

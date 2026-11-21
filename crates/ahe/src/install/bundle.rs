@@ -23,7 +23,7 @@
 use super::apply::{
     apply_plan_prepared, list_confined, parse_document, prepare_targets, read_confined,
     read_stat_confined, remove_confined, remove_dir_confined, render_document,
-    with_trailing_newline, write_confined, Applied, PreparedTarget,
+    with_trailing_newline, write_confined, Applied, PreparedTarget, WriteStage,
 };
 use super::{
     adapt, harnesses, scope_relative, Artifact, HookDecl, HookSurface, InstallationPlan,
@@ -211,8 +211,11 @@ impl fmt::Display for BundleConflict {
 pub fn bundle_conflicts(root: &Path, bundle: &Bundle) -> Result<Vec<BundleConflict>, Vec<String>> {
     let plan = bundle.plan()?;
     let ledgers = load_ledgers(root);
+    let pending = load_pending_records(root);
     let states = prepare_targets(root, &plan);
-    Ok(conflicts_for(root, bundle, &plan, &ledgers, &states))
+    Ok(conflicts_for(
+        root, bundle, &plan, &ledgers, &pending, &states,
+    ))
 }
 
 /// The conflict pass [`install_bundle`] and [`bundle_conflicts`] share —
@@ -223,6 +226,7 @@ fn conflicts_for(
     bundle: &Bundle,
     plan: &InstallationPlan,
     ledgers: &[Ledger],
+    pending: &[Ledger],
     states: &[PreparedTarget],
 ) -> Vec<BundleConflict> {
     let mut conflicts = Vec::new();
@@ -236,7 +240,11 @@ fn conflicts_for(
     for (index, artifact) in plan.artifacts.iter().enumerate() {
         let path = root.join(&artifact.path);
         let mut claimed = false;
-        for ledger in ledgers.iter().filter(|ledger| ledger.name != bundle.name) {
+        for ledger in ledgers
+            .iter()
+            .chain(pending.iter())
+            .filter(|ledger| ledger.name != bundle.name)
+        {
             let Some(recorded) = ledger
                 .artifacts
                 .iter()
@@ -402,6 +410,11 @@ struct LedgerArtifact {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppliedOwnership {
     Written,
+    /// The write intent was persisted but the write's completion never
+    /// was — a crash between the two markers. Reconciled against the
+    /// live file when the record is read: still-matching baseline means
+    /// the write never ran.
+    Intent,
     Unwritten,
     Unknown,
 }
@@ -412,6 +425,7 @@ fn ser_applied<S: serde::Serializer>(
 ) -> Result<S::Ok, S::Error> {
     match applied {
         Some(AppliedOwnership::Written) => serializer.serialize_str("written"),
+        Some(AppliedOwnership::Intent) => serializer.serialize_str("intent"),
         Some(AppliedOwnership::Unwritten) => serializer.serialize_str("unwritten"),
         Some(AppliedOwnership::Unknown) => serializer.serialize_str("unknown"),
         None => serializer.serialize_none(),
@@ -432,6 +446,7 @@ fn de_applied<'de, D: serde::Deserializer<'de>>(
         Some(serde_json::Value::Bool(false)) => Some(AppliedOwnership::Unwritten),
         Some(serde_json::Value::String(text)) => match text.as_str() {
             "written" => Some(AppliedOwnership::Written),
+            "intent" => Some(AppliedOwnership::Intent),
             "unwritten" => Some(AppliedOwnership::Unwritten),
             "unknown" => Some(AppliedOwnership::Unknown),
             _ => return Err(serde::de::Error::custom("invalid applied ownership record")),
@@ -705,21 +720,53 @@ fn read_ledger_record(root: &Path, relative: &Path) -> io::Result<LedgerRead> {
 /// is read through the same no-follow chain as artifact writes: a
 /// symlinked `.ahe` component or ledger file claims nothing.
 fn load_ledgers(root: &Path) -> Vec<Ledger> {
-    let Ok(names) = list_confined(root, Path::new(LEDGER_DIR)) else {
+    load_records(root, LEDGER_DIR)
+}
+
+/// Every trusted pending record parked under `.ahe/pending/` — evidence
+/// an interrupted install left behind. Its claims conflict the same way
+/// a committed ledger's do: the files it proves ownership of stay
+/// spoken for until resume or uninstall settles them.
+fn load_pending_records(root: &Path) -> Vec<Ledger> {
+    load_records(root, PENDING_DIR)
+}
+
+fn load_records(root: &Path, dir: &str) -> Vec<Ledger> {
+    let Ok(names) = list_confined(root, Path::new(dir)) else {
         return Vec::new();
     };
     names
         .into_iter()
         .filter(|name| Path::new(name).extension().is_some_and(|ext| ext == "json"))
-        .map(|name| Path::new(LEDGER_DIR).join(name))
+        .map(|name| Path::new(dir).join(name))
         .filter_map(|relative| {
             let LedgerRead::Trusted(text) = read_ledger_record(root, &relative).ok()? else {
                 return None;
             };
             let name = relative.file_stem()?.to_str()?.to_owned();
-            parse_ledger(&text, &name).ok()
+            parse_ledger(&text, &name).ok().map(|mut ledger| {
+                reconcile_intents(root, &mut ledger);
+                ledger
+            })
         })
         .collect()
+}
+/// Resolve parked `Intent` marks against the live tree: an artifact whose
+/// file still carries the recorded pre-write baseline proves the write
+/// never ran (`Unwritten`); anything else keeps the conservative
+/// `Written` so restore paths still try to undo the change.
+fn reconcile_intents(root: &Path, ledger: &mut Ledger) {
+    for artifact in &mut ledger.artifacts {
+        if artifact.applied != Some(AppliedOwnership::Intent) {
+            continue;
+        }
+        artifact.applied = Some(match read_confined(root, Path::new(&artifact.path)) {
+            // An unreadable target cannot prove the write never ran.
+            Err(_) => AppliedOwnership::Written,
+            Ok(live) if live == artifact.original => AppliedOwnership::Unwritten,
+            Ok(_) => AppliedOwnership::Written,
+        });
+    }
 }
 
 /// Parse and identity-check a ledger record — the file's own `name` must
@@ -751,12 +798,17 @@ fn load_pending(root: &Path, name: &str) -> io::Result<Option<Ledger>> {
             ))
         }
     };
-    parse_ledger(&text, name).map(Some).map_err(|message| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("pending bundle record {}: {message}", relative.display()),
-        )
-    })
+    parse_ledger(&text, name)
+        .map_err(|message| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("pending bundle record {}: {message}", relative.display()),
+            )
+        })
+        .map(|mut ledger| {
+            reconcile_intents(root, &mut ledger);
+            Some(ledger)
+        })
 }
 
 // ------------------------------- install ----------------------------------
@@ -884,8 +936,9 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
     let mut parked_here = false;
     loop {
         let ledgers = load_ledgers(root);
+        let pending_records = load_pending_records(root);
         let states = prepare_targets(root, &plan);
-        let mut conflicts = conflicts_for(root, bundle, &plan, &ledgers, &states);
+        let mut conflicts = conflicts_for(root, bundle, &plan, &ledgers, &pending_records, &states);
 
         // A pending record survives an interrupted install. Same fingerprint
         // means a retry of the same plan — its recorded originals are the
@@ -1007,7 +1060,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         // shadow. A persist failure rolls the apply back like a write
         // failure — unrecorded writes are exactly what this closes.
         let persist_evidence = !reinstalled;
-        let mut on_applied = |applied: &Applied| -> io::Result<()> {
+        let mut on_applied = |applied: &Applied, stage: WriteStage| -> io::Result<()> {
             if !persist_evidence {
                 return Ok(());
             }
@@ -1018,7 +1071,10 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             else {
                 return Ok(());
             };
-            record.applied = Some(AppliedOwnership::Written);
+            record.applied = Some(match stage {
+                WriteStage::Intent => AppliedOwnership::Intent,
+                WriteStage::Landed => AppliedOwnership::Written,
+            });
             let doc = applied
                 .original
                 .as_deref()
@@ -1091,9 +1147,23 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                             artifact.original = original.clone();
                         } else {
                             // A reinstall keeps the first install's
-                            // baseline — the restore anchor for the whole
-                            // continuous install — and only unions in the
-                            // changes this rewrite demonstrably owned.
+                            // baseline while ownership is already proven —
+                            // the restore anchor for the whole continuous
+                            // install. When this rewrite is the first
+                            // provable ownership (a Create that matched on
+                            // first install recorded the foreign bytes as
+                            // `original`), the baseline belongs to this
+                            // write instead — restoring stale foreign
+                            // bytes would resurrect a file the user
+                            // deleted since.
+                            let proven = artifact.applied == Some(AppliedOwnership::Written)
+                                || artifact
+                                    .contributions
+                                    .as_ref()
+                                    .is_some_and(|c| c != &Value::Object(Map::new()));
+                            if !proven {
+                                artifact.original = original.clone();
+                            }
                             artifact.contributions =
                                 union_contributions(&artifact.contributions, owned.as_ref());
                         }
@@ -1464,6 +1534,7 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
         });
     }
     let mut ledger = ledger;
+    reconcile_intents(root, &mut ledger);
     ledger
         .verify(name)
         .map_err(|message| UninstallError::UntrustedLedger {

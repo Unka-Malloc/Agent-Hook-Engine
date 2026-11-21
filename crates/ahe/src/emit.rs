@@ -103,13 +103,27 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
         // applies. An explicit verdict_events verdict overrides the
         // action table; an absent entry falls back to the generic
         // `decision` slot the action table describes.
-        let support = if matches!(k, ActionKind::Block | ActionKind::Approve) {
+        let base = action_support(k);
+        let support = if k == ActionKind::InjectContext {
+            // Context is an event-specific contract on this dialect — a
+            // harness that records no channel for the event (SessionEnd
+            // discards every output field) must refuse the text rather
+            // than emit a field the host never reads.
+            caps.context_support(ev)
+        } else if matches!(k, ActionKind::Block | ActionKind::Approve) {
             match caps.verdict_support(ev) {
-                Support::Unknown => action_support(k),
+                Support::Unknown => base,
                 specific => specific,
             }
+        } else if base == Support::Partial
+            && matches!(k, ActionKind::Followup | ActionKind::SystemMessage)
+            && caps.context_support(ev) != Support::Supported
+        {
+            // A Partial kind lowers onto the context channel — when this
+            // event carries none, the fold would drop the intent silently.
+            Support::Unsupported
         } else {
-            action_support(k)
+            base
         };
         match support {
             Support::Supported | Support::Partial => {}
@@ -710,6 +724,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn context_rides_only_events_with_a_context_channel() {
+        // `hookSpecificOutput.additionalContext` is an event-specific
+        // contract: SessionStart documents it, SessionEnd discards every
+        // output field — the same text must deliver on one and refuse on
+        // the other rather than claim a channel that does not exist.
+        let r = rsp(|r| r.contexts.push("remember this".into()));
+        let out = emit("claude", HookEvent::SessionStart, &r).unwrap();
+        assert_eq!(
+            out["hookSpecificOutput"]["additionalContext"],
+            "remember this"
+        );
+        let err = emit("claude", HookEvent::SessionEnd, &r).unwrap_err();
+        assert!(err[0].contains("unsupported"));
+        // Copilot documents the channel on sessionStart only.
+        emit("copilot", HookEvent::SessionStart, &r).unwrap();
+        emit("copilot", HookEvent::SessionEnd, &r).unwrap_err();
     }
 
     #[test]

@@ -66,14 +66,14 @@ fn arg(args: &[String], flag: &str) -> Option<String> {
 }
 
 /// A value-taking option without its argument must not degrade to
-/// "flag absent" — a trailing `--scopes` would otherwise run the guard
-/// without the rules the invocation asked it to enforce. Rejects the
-/// optional value flags when they land last or are followed by another
-/// flag, and fires before any evaluation.
-fn reject_missing_option_values(args: &[String]) {
-    const VALUE_FLAGS: &[&str] = &["--scopes", "--timeout-ms", "--verdict", "--session"];
+/// "flag absent" or consume the next flag as its value — a trailing
+/// `--scopes` would otherwise run the guard without the rules it was
+/// asked to enforce, and `--state-dir --session s` would take
+/// `--session` as the directory. Every flag the subcommand takes a
+/// value for is checked before any input is read or effect performed.
+fn reject_missing_option_values(args: &[String], value_flags: &[&str]) {
     for (i, a) in args.iter().enumerate() {
-        if VALUE_FLAGS.contains(&a.as_str())
+        if value_flags.contains(&a.as_str())
             && (i + 1 == args.len() || args[i + 1].starts_with("--"))
         {
             eprintln!("{a} requires a value");
@@ -82,6 +82,21 @@ fn reject_missing_option_values(args: &[String]) {
         }
     }
 }
+
+/// `run` takes a value for every option it understands.
+const RUN_VALUE_FLAGS: &[&str] = &[
+    "--program",
+    "--harness",
+    "--event",
+    "--state-dir",
+    "--session",
+    "--timeout-ms",
+    "--verdict",
+    "--scopes",
+];
+
+/// `fire` takes a value for every option it understands.
+const FIRE_VALUE_FLAGS: &[&str] = &["--binding", "--session", "--state-dir"];
 
 fn stdin_payload() -> Value {
     let mut stdin = String::new();
@@ -98,7 +113,7 @@ fn stdin_payload() -> Value {
 /// the resulting contract. Invocation errors exit 2; a guarded or failed
 /// delivery is a fail-open `{}` with diagnostics on stderr.
 fn fire(args: &[String]) -> ! {
-    reject_missing_option_values(args);
+    reject_missing_option_values(args, FIRE_VALUE_FLAGS);
     let Some(binding_path) = arg(args, "--binding") else {
         eprintln!("missing required --binding");
         eprintln!("{USAGE}");
@@ -592,7 +607,7 @@ fn main() {
             std::process::exit(2);
         }
     }
-    reject_missing_option_values(&args);
+    reject_missing_option_values(&args, RUN_VALUE_FLAGS);
     let (Some(prog_path), Some(harness), Some(event_s), Some(dir)) = (
         arg(&args, "--program"),
         arg(&args, "--harness"),

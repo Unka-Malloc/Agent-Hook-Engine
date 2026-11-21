@@ -171,10 +171,24 @@ pub(crate) fn prepare_targets(root: &Path, plan: &InstallationPlan) -> Vec<Prepa
         .collect()
 }
 
+/// When in the write sequence `on_applied` fires — `Intent` *before* the
+/// replacement bytes touch the target, `Landed` after they do. The
+/// intent record is the durable evidence that a crash mid-write leaves
+/// an explainable artifact: on resume the pending entry reconciles
+/// `Intent` against the live file — bytes still matching the recorded
+/// baseline mean the write never ran (`Unwritten`), anything else means
+/// the write (or a concurrent edit) reached disk and the artifact stays
+/// `Written` for restore purposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteStage {
+    Intent,
+    Landed,
+}
+
 /// Apply every artifact under `root`, restoring already-written files if a
 /// later artifact fails.
 pub fn apply_plan(root: &Path, plan: &InstallationPlan) -> Result<ApplyReport, ApplyError> {
-    apply_plan_prepared(root, plan, &[], &mut |_| Ok(()))
+    apply_plan_prepared(root, plan, &[], &mut |_, _| Ok(()))
 }
 
 /// [`apply_plan`] over targets [`prepare_targets`] already read: while a
@@ -189,7 +203,7 @@ pub(crate) fn apply_plan_prepared(
     root: &Path,
     plan: &InstallationPlan,
     prepared: &[PreparedTarget],
-    on_applied: &mut dyn FnMut(&Applied) -> io::Result<()>,
+    on_applied: &mut dyn FnMut(&Applied, WriteStage) -> io::Result<()>,
 ) -> Result<ApplyReport, ApplyError> {
     // Authorization precedes every mutation: all targets must resolve
     // inside the install's own catalog before a directory is created or
@@ -276,6 +290,25 @@ pub(crate) fn apply_plan_prepared(
             continue;
         }
 
+        // The intent record lands before the replacement bytes do: a
+        // crash between the two leaves `Intent` parked beside the
+        // baseline the write was about to replace, and resume can read
+        // the live file to decide whether the write ran.
+        let record = Applied {
+            relative: artifact.path.clone(),
+            original: existing,
+            written: desired.clone(),
+        };
+        if let Err(source) = on_applied(&record, WriteStage::Intent) {
+            return Err(rollback(
+                root,
+                ApplyError::Write {
+                    path: path.clone(),
+                    source,
+                },
+                &applied,
+            ));
+        }
         if let Err(source) = write_confined(root, &artifact.path, &desired) {
             return Err(rollback(
                 root,
@@ -286,12 +319,8 @@ pub(crate) fn apply_plan_prepared(
                 &applied,
             ));
         }
-        applied.push(Applied {
-            relative: artifact.path.clone(),
-            original: existing,
-            written: desired,
-        });
-        if let Err(source) = on_applied(applied.last().expect("pushed")) {
+        applied.push(record);
+        if let Err(source) = on_applied(applied.last().expect("pushed"), WriteStage::Landed) {
             return Err(rollback(
                 root,
                 ApplyError::Write {

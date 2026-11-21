@@ -25,6 +25,13 @@ pub struct HarnessCaps {
     /// — a verdict emitted for it would claim a ruling the host never
     /// applies. An absent event means unprobed: refuse, never guess.
     pub verdict_events: &'static [(HookEvent, Support)],
+    /// Events whose contract reads injected context through an
+    /// event-specific channel — `Supported` records a documented channel
+    /// (claude's `hookSpecificOutput.additionalContext`), `Unsupported`
+    /// records an event whose contract drops or ignores context output
+    /// (SessionEnd discards all JSON fields). An absent event defers to
+    /// [`HarnessCaps::context_support`]'s family default.
+    pub context_events: &'static [(HookEvent, Support)],
     /// Wire-name overrides where a host's event spelling diverges from the
     /// family's default (e.g. Devin's `PostCompaction` vs Claude's
     /// `PostCompact`).
@@ -72,6 +79,44 @@ impl HarnessCaps {
             .map(|(_, s)| *s)
             .unwrap_or(Support::Unknown)
     }
+
+    /// Whether this event's contract reads injected context — the
+    /// event-specific table wins when it records the event; otherwise
+    /// the harness's family decides: `generic` hosts carry context only
+    /// where the table says so, envelope-level families (devin folds
+    /// context into `additional_context`, cursor into `systemMessage`)
+    /// apply it regardless, and `antigravity` applies it on the
+    /// injectSteps contracts only.
+    pub fn context_support(&self, ev: HookEvent) -> Support {
+        if let Some((_, s)) = self.context_events.iter().find(|(e, _)| *e == ev) {
+            return *s;
+        }
+        match self.family {
+            // Cursor's `additional_context` is envelope-level — every
+            // event the family wires carries it the same way.
+            "cursor" => Support::Supported,
+            // Antigravity delivers context on the contracts that carry
+            // it: injectSteps on UserPromptSubmit/PostAgentResponse and
+            // the documented `reason` merge on PreToolUse. Its remaining
+            // events accept nothing but a decision (or nothing at all).
+            "antigravity" => {
+                if matches!(
+                    ev,
+                    HookEvent::PreToolUse
+                        | HookEvent::UserPromptSubmit
+                        | HookEvent::PostAgentResponse
+                ) {
+                    Support::Supported
+                } else {
+                    Support::Unsupported
+                }
+            }
+            // The generic dialect has no envelope-level context channel —
+            // `hookSpecificOutput.additionalContext` is an event-specific
+            // contract, so only an explicit table entry may claim it.
+            _ => Support::Unsupported,
+        }
+    }
 }
 
 /// Every harness name [`capabilities`] answers for. Freshness checks use this
@@ -113,6 +158,28 @@ const COPILOT_EVENTS: &[(HookEvent, Support)] = &[
 /// schema). A harness absent from this table lowers PermissionRequest
 /// through its generic `decision` slot.
 const PERMISSION_REQUEST_VERDICT: &[(HookEvent, Support)] = &[(HookEvent::PermissionRequest, S)];
+
+/// Claude's documented `hookSpecificOutput.additionalContext` events
+/// (hooks reference: SessionStart, UserPromptSubmit, PostToolUse,
+/// PostToolUseFailure, Stop, SubagentStart, SubagentStop). Events absent
+/// here — SessionEnd discards every output field, PreCompact keeps only
+/// `decision` — carry no context channel.
+const CLAUDE_CONTEXT: &[(HookEvent, Support)] = &[
+    (HookEvent::SessionStart, S),
+    (HookEvent::UserPromptSubmit, S),
+    (HookEvent::PreToolUse, S),
+    (HookEvent::PostToolUse, S),
+    (HookEvent::PostToolUseFailure, S),
+    (HookEvent::Stop, S),
+    (HookEvent::SubagentStart, S),
+    (HookEvent::SubagentStop, S),
+];
+
+/// Copilot's documented `additionalContext` events — sessionStart and
+/// subagentStart accept it; every other event's output contract is
+/// unprobed or absent.
+const COPILOT_CONTEXT: &[(HookEvent, Support)] =
+    &[(HookEvent::SessionStart, S), (HookEvent::SubagentStart, S)];
 
 // Devin: official lifecycle docs list eight events.
 const DEVIN_EVENTS: &[(HookEvent, Support)] = &[
@@ -335,6 +402,10 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             events: DEVIN_EVENTS,
             actions: DEVIN_ACTIONS,
             verdict_events: &[],
+            // Devin's dialect is the claude-compatible generic contract —
+            // `hookSpecificOutput.additionalContext` applies on the same
+            // documented events.
+            context_events: CLAUDE_CONTEXT,
             // Devin's wire name for post_compaction is PostCompaction, not
             // the family default PostCompact.
             event_names: &[(HookEvent::PostCompaction, "PostCompaction")],
@@ -346,6 +417,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             events: CLAUDE_EVENTS,
             actions: CLAUDE_ACTIONS,
             verdict_events: PERMISSION_REQUEST_VERDICT,
+            context_events: CLAUDE_CONTEXT,
             event_names: &[],
             payload_fields: &["transcript_path", "stop_hook_active"],
             scope: ScopeCaps { tool: S, args: S },
@@ -355,6 +427,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             events: CODEX_EVENTS,
             actions: CODEX_ACTIONS,
             verdict_events: PERMISSION_REQUEST_VERDICT,
+            context_events: &[],
             event_names: &[],
             payload_fields: &["source"],
             scope: ScopeCaps { tool: S, args: S },
@@ -364,6 +437,9 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             events: CURSOR_EVENTS,
             actions: CURSOR_ACTIONS,
             verdict_events: &[],
+            // Cursor's `systemMessage` is envelope-level — every event
+            // carries it the same way.
+            context_events: &[],
             event_names: &[],
             payload_fields: &[],
             scope: ScopeCaps { tool: S, args: S },
@@ -376,6 +452,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             // no decision object, so a verdict emitted for it claims a
             // ruling the host never applies.
             verdict_events: &[(HookEvent::PermissionRequest, X)],
+            context_events: &[],
             event_names: &[],
             payload_fields: &[],
             scope: ScopeCaps { tool: S, args: S },
@@ -385,6 +462,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             events: OPENCODE_EVENTS,
             actions: OPENCODE_ACTIONS,
             verdict_events: &[],
+            context_events: &[],
             event_names: &[],
             // Plugin tool-event payloads are unprobed, so both scope
             // dimensions stay Unknown rather than guessed.
@@ -396,6 +474,10 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             events: ANTIGRAVITY_EVENTS,
             actions: ANTIGRAVITY_ACTIONS,
             verdict_events: &[],
+            // injectSteps rides the PreToolUse/PostAgentResponse
+            // contracts only — the family default in context_support
+            // records that boundary.
+            context_events: &[],
             event_names: &[],
             payload_fields: &["invocationNum", "artifactDirectoryPath"],
             scope: ScopeCaps { tool: S, args: S },
@@ -405,6 +487,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             events: NO_SURFACE_EVENTS,
             actions: &[],
             verdict_events: &[],
+            context_events: &[],
             event_names: &[],
             payload_fields: &[],
             // No hook surface at all: the capability declaration says so
@@ -418,6 +501,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             // action kind refuses rather than guessing a verdict shape.
             actions: &[],
             verdict_events: &[],
+            context_events: COPILOT_CONTEXT,
             event_names: &[],
             payload_fields: &[],
             scope: ScopeCaps { tool: U, args: U },
@@ -427,6 +511,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             events: COMMAND_CODE_EVENTS,
             actions: &[],
             verdict_events: &[],
+            context_events: &[],
             event_names: &[],
             payload_fields: &[],
             // PreToolUse fires but the payload's tool_name/argument shape

@@ -987,6 +987,112 @@ fn a_pending_record_uninstalls_the_partial_install_it_records() {
 }
 
 #[test]
+fn an_interrupted_install_still_conflicts_on_its_recorded_claims() {
+    // A parked pending record is evidence a second bundle must respect:
+    // the interrupted install owns what its record proves, so a new
+    // bundle merging onto the same slot refuses instead of joining a
+    // write the parked record will later restore.
+    let home = TempHome::new("pending-conflict");
+    let mut first = bundle(
+        "first",
+        &["claude"],
+        vec![hook(HookEvent::SessionStart, "s.sh")],
+    );
+    first.artifacts = vec![Artifact {
+        path: PathBuf::from("conflict.json"),
+        content: "{\"enabled\":true}".to_owned(),
+        mode: WriteMode::JsonMerge {
+            at: "hooks".to_owned(),
+        },
+    }];
+    install_bundle(home.path(), &first).expect("first install");
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(
+        home.path().join(".ahe/bundles/first.json"),
+        home.path().join(".ahe/pending/first.json"),
+    )
+    .unwrap();
+
+    let mut second = bundle(
+        "second",
+        &["claude"],
+        vec![hook(HookEvent::SessionStart, "t.sh")],
+    );
+    second.artifacts = vec![Artifact {
+        path: PathBuf::from("conflict.json"),
+        content: "{\"enabled\":false}".to_owned(),
+        mode: WriteMode::JsonMerge {
+            at: "hooks".to_owned(),
+        },
+    }];
+    let error = install_bundle(home.path(), &second).expect_err("pending claims must refuse");
+    let InstallError::Conflicts(conflicts) = error else {
+        panic!("expected conflicts, got {error}");
+    };
+    assert!(conflicts.contains(&BundleConflict::SharedEntries {
+        path: home.path().join("conflict.json"),
+        owner: "first".to_owned(),
+    }));
+}
+
+#[test]
+fn an_intent_marked_write_reconciles_against_the_live_file() {
+    // `applied: "intent"` proves the engine was about to write, not that
+    // it did. Uninstall reads the live file against the recorded
+    // baseline: untouched bytes mean the write never ran and the file
+    // is preserved; the installed content means the write landed and
+    // the baseline is restored.
+    let home = TempHome::new("intent-reconcile");
+    let before = "{\n  \"hooks\": {\"Stop\": []}\n}\n";
+    home.write(".claude/settings.json", before);
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    let committed = home.path().join(".ahe/bundles/a4aa-core.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    let real_original = record["artifacts"][0]["original"].clone();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(&committed, home.path().join(".ahe/pending/a4aa-core.json")).unwrap();
+
+    // Case one: the intent was recorded but the pre-write baseline is
+    // still live — the crash landed before the write. Restoring would
+    // revert bytes the engine never changed.
+    let baseline = fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
+    record["artifacts"][0]["applied"] = serde_json::json!("intent");
+    record["artifacts"][0]["original"] = serde_json::json!(baseline);
+    home.write_engine(
+        ".ahe/pending/a4aa-core.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert!(report.restored.is_empty() && report.removed.is_empty());
+    assert_eq!(
+        fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
+        baseline
+    );
+
+    // Case two: the recorded intent reached disk — the live file carries
+    // the engine's merge, so the restore runs and the baseline returns.
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    record["artifacts"][0]["applied"] = serde_json::json!("intent");
+    record["artifacts"][0]["original"] = real_original;
+    home.write_engine(
+        ".ahe/pending/a4aa-core.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert_eq!(report.restored.len(), 1);
+    assert_eq!(
+        fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
+        before
+    );
+}
+
+#[test]
 fn a_baseline_drift_before_apply_reregisters_the_pending_record() {
     let home = TempHome::new("drift-reregister");
     home.write(
