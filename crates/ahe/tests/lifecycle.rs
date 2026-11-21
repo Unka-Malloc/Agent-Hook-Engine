@@ -340,3 +340,28 @@ fn state_save_beneath_a_search_only_ancestor_initializes() {
     result.expect("state save beneath a search-only ancestor");
     assert!(ahe::eval::State::path_in(&dir, "s1").exists());
 }
+
+#[test]
+#[cfg(unix)]
+fn an_owner_only_chain_reaches_the_unopenable_ancestor_and_stops() {
+    // A directory left visible by a failed earlier sync must be
+    // confirmed on the retry — private_dir walks the contiguous
+    // owner-only chain it could have created instead of reading a
+    // visible directory as established. The chain ends where the
+    // engine's reach does: an ancestor it cannot open bounds the
+    // confirmation, it does not refuse it.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("dir-chain-confirm");
+    let gate = home.path().join("gate");
+    let dir = gate.join("state");
+    fs::create_dir_all(&dir).unwrap();
+    // Already engine-shaped — owner-only, as private_dir leaves it —
+    // so the confirmation walk ascends to the unopenable gate.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o111)).unwrap();
+
+    let result = ahe::eval::State::default().save(&dir, "s1");
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o700)).unwrap();
+    result.expect("an owner-only chain stops at the unopenable ancestor");
+    assert!(ahe::eval::State::path_in(&dir, "s1").exists());
+}

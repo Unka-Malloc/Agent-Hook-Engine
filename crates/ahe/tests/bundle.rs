@@ -2470,6 +2470,149 @@ fn a_revert_mark_on_a_gone_target_resolves() {
 }
 
 #[test]
+#[cfg(unix)]
+fn an_untrusted_pending_journal_refuses_uninstall() {
+    // A pending journal beside the committed ledger that fails the
+    // owner-only custody check is evidence, not absence: restoring on
+    // the committed record alone and deleting the journal would leave
+    // hooks an interrupted reinstall wrote with no recovery record.
+    // The uninstall refuses before either record or any artifact is
+    // touched.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("untrusted-journal");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+
+    let committed = home.read(".ahe/bundles/first.json");
+    home.write_engine(".ahe/pending/first.json", &committed);
+    fs::set_permissions(
+        home.path().join(".ahe/pending/first.json"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    let error = uninstall_bundle(home.path(), "first")
+        .expect_err("an untrusted journal must refuse the uninstall");
+    assert!(
+        matches!(error, UninstallError::UntrustedLedger { .. }),
+        "{error}"
+    );
+    assert!(home.exists(".ahe/bundles/first.json"));
+    assert!(home.exists(".ahe/pending/first.json"));
+    assert!(home.exists(".claude/settings.json"));
+
+    // Custody restored, the uninstall settles both records.
+    fs::set_permissions(
+        home.path().join(".ahe/pending/first.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    uninstall_bundle(home.path(), "first").expect("a trusted journal uninstalls with the ledger");
+    assert!(!home.exists(".ahe/bundles/first.json"));
+    assert!(!home.exists(".ahe/pending/first.json"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_reinstall_refuses_while_its_journal_holds_an_unresolved_mark() {
+    // A parked `reverting` mark whose target still will not read is
+    // evidence the merge cannot safely fold: merging and rewriting the
+    // journal over it would discard the mark's shadowed proof and its
+    // rollback baseline. The same-bundle install refuses before the
+    // journal or any artifact is touched — a retry resolves the mark
+    // once the target reads again.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("reinstall-unresolved");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+
+    let committed = home.path().join(".ahe/bundles/first.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    let artifact_path = record["artifacts"][0]["path"].as_str().unwrap().to_owned();
+    record["artifacts"][0]["applied"] = serde_json::json!("reverting");
+    record["artifacts"][0]["revertBaseline"] = serde_json::json!("baseline");
+    home.write_engine(
+        ".ahe/pending/first.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+
+    fs::set_permissions(
+        home.path().join(&artifact_path),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let before = fs::read_to_string(home.path().join(".ahe/pending/first.json")).unwrap();
+    let error = install_bundle(home.path(), &manifest)
+        .expect_err("an unresolved mark must refuse the reinstall");
+    fs::set_permissions(
+        home.path().join(&artifact_path),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(matches!(error, InstallError::Pending { .. }), "{error}");
+    // The journal was neither merged nor rewritten — the mark's
+    // evidence survived untouched.
+    assert_eq!(
+        fs::read_to_string(home.path().join(".ahe/pending/first.json")).unwrap(),
+        before
+    );
+
+    // Readable again, the mark resolves and the reinstall proceeds.
+    let report =
+        install_bundle(home.path(), &manifest).expect("a retry installs once the mark resolves");
+    assert!(report.reinstalled);
+    assert!(!home.exists(".ahe/pending/first.json"));
+}
+
+#[test]
+fn a_revert_mark_resolves_when_the_targets_parent_chain_is_gone() {
+    // The target's whole subtree vanished — possibly an unsynced
+    // rename. Before the claim may clear, reconcile syncs the nearest
+    // existing confined ancestor holding the missing entry; the mark
+    // then resolves and stops claiming the path for the peer.
+    let home = TempHome::new("reverting-gone-chain");
+    let mut manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("deep/nested/extra.json"),
+        content: "owned\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+
+    let committed = home.path().join(".ahe/bundles/first.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(&committed, home.path().join(".ahe/pending/first.json")).unwrap();
+    {
+        let artifact = record["artifacts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|a| a["path"] == "deep/nested/extra.json")
+            .expect("extra artifact");
+        artifact["applied"] = serde_json::json!("reverting");
+    }
+    home.write_engine(
+        ".ahe/pending/first.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    fs::remove_dir_all(home.path().join("deep")).unwrap();
+
+    let mut peer = bundle("second", &["claude"], vec![hook(HookEvent::Stop, "b.sh")]);
+    peer.artifacts = vec![Artifact {
+        path: PathBuf::from("deep/nested/extra.json"),
+        content: "peer\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &peer)
+        .expect("the missing chain resolves through its nearest ancestor");
+    assert_eq!(home.read("deep/nested/extra.json"), "peer\n");
+}
+
+#[test]
 fn a_reinstall_drops_the_journal_only_after_the_record_is_confirmed() {
     // A stray journal beside an equal committed ledger is the previous
     // commit's crash window: the reinstall confirms the ledger's entry

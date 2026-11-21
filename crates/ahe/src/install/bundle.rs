@@ -1209,6 +1209,15 @@ pub enum InstallError {
         source: io::Error,
         unrestored: Vec<String>,
     },
+    /// This bundle's own pending journal still carries a mid-attempt
+    /// mark no reconcile could settle — a target that will not read, or
+    /// a revert whose directory entry could not be confirmed. Merging
+    /// or rewriting the journal over it would discard the mark's
+    /// shadowed proof and its rollback baseline, so the install refuses
+    /// before the journal or any artifact is touched. Nothing was
+    /// mutated; a retry resolves the mark once the target reads or its
+    /// entry confirms.
+    Pending { path: PathBuf, message: String },
 }
 
 impl fmt::Display for InstallError {
@@ -1246,6 +1255,9 @@ impl fmt::Display for InstallError {
                 path.display(),
                 unrestored.join("; ")
             ),
+            InstallError::Pending { path, message } => {
+                write!(f, "pending bundle journal {}: {message}", path.display())
+            }
         }
     }
 }
@@ -1334,6 +1346,29 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             Some(_) => false,
             None => false,
         };
+        // A mark the journal still cannot settle — a target that will
+        // not read, or a revert whose directory entry could not be
+        // confirmed — is evidence this install must not merge or
+        // rewrite: the merged record and the rewritten journal would
+        // discard the mark's shadowed proof and its rollback baseline.
+        // Refuse before the journal or any artifact is touched; a retry
+        // resolves the mark once the target reads or its entry confirms.
+        if let Some(blocked) = pending.as_ref().and_then(|journal| {
+            journal.artifacts.iter().find(|artifact| {
+                matches!(
+                    artifact.applied,
+                    Some(AppliedOwnership::Intent) | Some(AppliedOwnership::Reverting)
+                )
+            })
+        }) {
+            return Err(InstallError::Pending {
+                path: root.join(pending_relative(&bundle.name)),
+                message: format!(
+                    "journal evidence for {} is unresolved — retry once the target reads",
+                    blocked.path
+                ),
+            });
+        }
         if !conflicts.is_empty() {
             return Err(InstallError::Conflicts(conflicts));
         }
@@ -2124,7 +2159,18 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
                 }
                 merge_pending_evidence(&mut ledger, &journal);
             }
-            LedgerRead::Untrusted | LedgerRead::Missing => {}
+            // A journal a wider audience could have replaced is not
+            // "no journal": restoring from the committed record alone
+            // and deleting it would leave hooks an interrupted reinstall
+            // wrote with no recovery record. Refuse before any artifact
+            // is restored or either record is removed.
+            LedgerRead::Untrusted => {
+                return Err(UninstallError::UntrustedLedger {
+                    path: pending_file.clone(),
+                    message: "pending record is not an owner-only engine file".to_owned(),
+                })
+            }
+            LedgerRead::Missing => {}
         }
     }
     ledger

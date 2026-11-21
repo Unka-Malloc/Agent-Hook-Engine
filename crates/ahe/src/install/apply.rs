@@ -915,10 +915,35 @@ mod anchored {
     /// `fsync` on `relative`'s parent directory beneath `root` — the
     /// durability boundary a landed `renameat` or `unlinkat` must cross
     /// before a caller may drop the evidence describing it. It confirms
-    /// an entry without redoing the mutation that created it.
+    /// an entry without redoing the mutation that created it. When a
+    /// parent component is itself missing, the nearest existing
+    /// ancestor is synced instead: the first absent entry lives in that
+    /// ancestor, and confirming the absence is what keeps an unsynced
+    /// rename or unlink from resurrecting the target a crash could
+    /// still bring back.
     pub(super) fn sync_parent_beneath(root: &Path, relative: &Path) -> io::Result<()> {
         let (parent, _) = split(relative)?;
-        let dir = open_beneath(root, &parent, false)?;
+        let mut dir = anchor(root)?;
+        for component in parent.components() {
+            let Component::Normal(name) = component else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("confined path {} is not root-relative", relative.display()),
+                ));
+            };
+            let name = c_name(name)?;
+            dir = match open_dir_at(dir.as_raw_fd(), &name, false) {
+                Ok(next) => next,
+                // The first missing component's entry lives in `dir` —
+                // the nearest existing confined ancestor. Syncing it
+                // confirms the absence the same way syncing an existing
+                // parent confirms a present one.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return dir.sync_all();
+                }
+                Err(error) => return Err(error),
+            };
+        }
         dir.sync_all()
     }
 }
@@ -1033,7 +1058,8 @@ pub(crate) fn mutated_but_unconfirmed(_error: &io::Error) -> bool {
 /// `fsync` on `relative`'s parent directory under confinement — the
 /// durability boundary a landed rename or unlink must cross before the
 /// evidence describing it may be dropped. `NotFound` counts as
-/// confirmed: a parent that does not exist has no entries to lose.
+/// confirmed: the only component that can still be missing is `root`
+/// itself, and an absent root has no confined entries left to lose.
 pub(crate) fn sync_parent_confined(root: &Path, relative: &Path) -> io::Result<()> {
     #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
     {
