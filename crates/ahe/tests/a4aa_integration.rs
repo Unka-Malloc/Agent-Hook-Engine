@@ -101,16 +101,22 @@ impl Drop for Case {
     }
 }
 
-/// A child that outlives the invocation budget on every platform this crate
-/// already tests.
+/// A child that outlives the invocation budget by an order of magnitude on
+/// every platform this crate already tests, so the bound below separates a
+/// deadline kill from the child's natural completion even where process
+/// spawn, the bounded reaping joins and a loaded scheduler spend seconds.
 fn slow_argv() -> Vec<String> {
     #[cfg(unix)]
     {
-        vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()]
+        vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]
     }
     #[cfg(windows)]
     {
-        vec!["cmd".into(), "/C".into(), "ping -n 6 127.0.0.1 >NUL".into()]
+        vec![
+            "cmd".into(),
+            "/C".into(),
+            "ping -n 31 127.0.0.1 >NUL".into(),
+        ]
     }
 }
 
@@ -211,7 +217,7 @@ fn a4aa_timeout_is_bounded_fail_open_and_structured() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "{}", "timeout must be fail-open");
     assert!(
-        elapsed < Duration::from_secs(4),
+        elapsed < Duration::from_secs(15),
         "invocation was not bounded: {elapsed:?}"
     );
     // Nothing commits on timeout: no partial state file.

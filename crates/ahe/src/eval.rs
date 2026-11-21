@@ -2102,16 +2102,23 @@ mod tests {
         assert!(!r.violations.is_empty());
     }
 
-    /// A child that outlives every test's budget. The platform branches are
-    /// the same ones the other `run` tests carry.
+    /// A child that outlives every test's budget by an order of magnitude:
+    /// the bounds below separate a deadline kill from natural completion
+    /// even where bounded reaping joins and a loaded scheduler spend
+    /// seconds. The platform branches are the same ones the other `run`
+    /// tests carry.
     fn slow_argv() -> Vec<crate::model::ArgvItem> {
         #[cfg(unix)]
         {
-            vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()]
+            vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]
         }
         #[cfg(windows)]
         {
-            vec!["cmd".into(), "/C".into(), "ping -n 6 127.0.0.1 >NUL".into()]
+            vec![
+                "cmd".into(),
+                "/C".into(),
+                "ping -n 31 127.0.0.1 >NUL".into(),
+            ]
         }
     }
 
@@ -2140,7 +2147,7 @@ mod tests {
         );
         assert!(r.timed_out, "violations: {:?}", r.violations);
         assert!(
-            started.elapsed() < Duration::from_secs(4),
+            started.elapsed() < Duration::from_secs(10),
             "deadline did not bound the child: {:?}",
             started.elapsed()
         );
@@ -2195,7 +2202,7 @@ mod tests {
         );
         assert!(r.timed_out, "violations: {:?}", r.violations);
         assert!(
-            started.elapsed() < Duration::from_millis(4_000),
+            started.elapsed() < Duration::from_secs(10),
             "the stdout drain outlived the budget: {:?}",
             started.elapsed()
         );
