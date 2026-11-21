@@ -250,10 +250,11 @@ fn conflicts_for(
     for (index, artifact) in plan.artifacts.iter().enumerate() {
         let path = root.join(&artifact.path);
         let mut claimed = false;
-        for ledger in ledgers
+        for (ledger, settled) in ledgers
             .iter()
-            .chain(pending.iter())
-            .filter(|ledger| ledger.name != bundle.name)
+            .map(|ledger| (ledger, true))
+            .chain(pending.iter().map(|ledger| (ledger, false)))
+            .filter(|(ledger, _)| ledger.name != bundle.name)
         {
             let Some(recorded) = ledger
                 .artifacts
@@ -262,6 +263,13 @@ fn conflicts_for(
             else {
                 continue;
             };
+            // A pending journal claims only what reconcile proved it
+            // wrote: a mark that resolved `Unwritten` — a reverted write
+            // or one that never landed — owns nothing on disk and must
+            // not block another bundle's install.
+            if !settled && recorded.applied != Some(AppliedOwnership::Written) {
+                continue;
+            }
             claimed = true;
             match (&artifact.mode, &recorded.mode) {
                 (WriteMode::JsonMerge { at: at_new }, WriteMode::JsonMerge { at: at_recorded }) => {
@@ -425,6 +433,15 @@ struct LedgerArtifact {
     /// committed ledger never carries one — evidence there is settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prior: Option<Box<LedgerArtifact>>,
+    /// The bytes a parked `Reverting` mark was restoring *to*: the
+    /// observed pre-write state of the attempt being undone — which a
+    /// retry may have watched drift past the baseline the first install
+    /// recorded. Only ever present alongside the `Reverting` mark;
+    /// reconcile needs it to prove that revert completed when the file
+    /// holds bytes the attempt observed rather than bytes the first
+    /// install did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revert_baseline: Option<String>,
 }
 
 /// The recorded applied-ownership state — serialized explicitly as a
@@ -762,7 +779,13 @@ fn load_ledgers(root: &Path) -> Vec<Ledger> {
 /// a committed ledger's do: the files it proves ownership of stay
 /// spoken for until resume or uninstall settles them.
 fn load_pending_records(root: &Path) -> Vec<Ledger> {
-    load_records(root, PENDING_DIR)
+    let mut records = load_records(root, PENDING_DIR);
+    // Conflict checks and retries see the same resolved view uninstall
+    // does — a parked mid-attempt mark never blocks on its raw state.
+    for ledger in &mut records {
+        reconcile_intents(root, ledger);
+    }
+    records
 }
 
 fn load_records(root: &Path, dir: &str) -> Vec<Ledger> {
@@ -793,28 +816,36 @@ fn reconcile_intents(root: &Path, ledger: &mut Ledger) {
     for artifact in &mut ledger.artifacts {
         if artifact.applied == Some(AppliedOwnership::Reverting) {
             // A parked revert intent resolves like the restore it was
-            // about to run: the live file at-or-past its baseline — or
-            // gone — proves the revert completed; bytes still matching
-            // the write prove it never ran; anything else cannot prove
-            // the revert, so the claim stands.
+            // about to run. Bytes still matching the recorded write
+            // prove the revert never ran; bytes at the baseline *this*
+            // revert targeted — the observed pre-write state of the
+            // attempt it undoes — or the earlier committed baseline, or
+            // a now-absent file, prove it completed. Foreign bytes are
+            // judged like a restore that found the file moved on: a
+            // whole-file write leaves nothing of ours once its bytes
+            // are gone, while a merge's contributions may survive.
             let live = read_confined(root, Path::new(&artifact.path));
-            let reverted = match &live {
-                Ok(live) if live == &artifact.original => true,
-                Ok(None) => true,
-                Ok(live)
-                    if artifact
-                        .written
-                        .as_deref()
-                        .is_some_and(|w| live.as_deref() == Some(w)) =>
-                {
-                    false
+            let still_written = artifact
+                .written
+                .as_deref()
+                .is_some_and(|w| matches!(&live, Ok(Some(live)) if live == w));
+            let reverted = if still_written {
+                false
+            } else {
+                match &live {
+                    Ok(live) if live == &artifact.revert_baseline || live == &artifact.original => {
+                        true
+                    }
+                    Ok(None) => true,
+                    Ok(Some(_)) => matches!(artifact.mode, WriteMode::Create),
+                    Err(_) => false,
                 }
-                _ => false,
             };
             if reverted {
                 revert_record(artifact);
             } else {
                 artifact.applied = Some(AppliedOwnership::Written);
+                artifact.revert_baseline = None;
             }
             continue;
         }
@@ -874,6 +905,7 @@ fn revert_record(record: &mut LedgerArtifact) {
     } else {
         record.applied = Some(AppliedOwnership::Unwritten);
         record.written = None;
+        record.revert_baseline = None;
     }
 }
 
@@ -899,13 +931,24 @@ fn restore_applied_journaled(
             match status {
                 super::apply::RevertStatus::Reverting => {
                     record.applied = Some(AppliedOwnership::Reverting);
+                    // The baseline *this* revert restores to — the bytes
+                    // the attempt observed before writing, which a retry
+                    // may have found drifted past the first baseline.
+                    record.revert_baseline = apply
+                        .originals
+                        .iter()
+                        .find(|(path, _, _)| path == relative)
+                        .and_then(|(_, original, _)| original.clone());
                 }
                 super::apply::RevertStatus::Reverted => revert_record(record),
                 super::apply::RevertStatus::Skipped => match record.mode {
                     // A moved-on whole-file write owns nothing that
                     // remains; a merge may still carry contributions.
                     WriteMode::Create => revert_record(record),
-                    WriteMode::JsonMerge { .. } => record.applied = Some(AppliedOwnership::Written),
+                    WriteMode::JsonMerge { .. } => {
+                        record.applied = Some(AppliedOwnership::Written);
+                        record.revert_baseline = None;
+                    }
                 },
             }
         }
@@ -948,6 +991,7 @@ fn merge_pending_evidence(ledger: &mut Ledger, pending: &Ledger) {
                 // Shadow evidence is mid-attempt state — once the mark it
                 // guarded is resolved into the ledger, it settles.
                 park.prior = None;
+                park.revert_baseline = None;
                 ledger.artifacts.push(park);
             }
             continue;
@@ -977,6 +1021,7 @@ fn merge_pending_evidence(ledger: &mut Ledger, pending: &Ledger) {
             }
         }
         record.prior = None;
+        record.revert_baseline = None;
     }
 }
 
@@ -1298,9 +1343,14 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             match stage {
                 // The revert intent persists before the target changes —
                 // a crash mid-rollback leaves this mark for the next
-                // reader to resolve against the live file.
+                // reader to resolve against the live file. Its baseline
+                // is what *this* attempt observed before writing: a
+                // retry may have watched the file drift past the first
+                // install's baseline, and only the retry's own restore
+                // target proves its revert completed.
                 WriteStage::Reverting => {
                     record.applied = Some(AppliedOwnership::Reverting);
+                    record.revert_baseline = applied.original.clone();
                 }
                 // A rolled-back write restores whatever evidence it
                 // shadowed — an earlier attempt's proven mark stands —
@@ -1316,7 +1366,10 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 // inside and keep their mark.
                 WriteStage::Skipped => match record.mode {
                     WriteMode::Create => revert_record(record),
-                    WriteMode::JsonMerge { .. } => record.applied = Some(AppliedOwnership::Written),
+                    WriteMode::JsonMerge { .. } => {
+                        record.applied = Some(AppliedOwnership::Written);
+                        record.revert_baseline = None;
+                    }
                 },
                 // Landed after this attempt's own Intent: the per-attempt
                 // fields were set at the intent stage — only the mark
@@ -1339,6 +1392,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                         // what earlier writes proved.
                         record.prior = Some(Box::new(LedgerArtifact {
                             prior: None,
+                            revert_baseline: None,
                             ..record.clone()
                         }));
                     }
@@ -1428,6 +1482,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         let mut settled = ledger.clone();
         for artifact in &mut settled.artifacts {
             artifact.prior = None;
+            artifact.revert_baseline = None;
         }
         if reinstalled {
             // A repeat install that actually rewrote targets commits the
@@ -1623,6 +1678,7 @@ fn attempt_artifacts(
             // implicit ownership.
             applied: Some(AppliedOwnership::Unknown),
             prior: None,
+            revert_baseline: None,
         });
     }
     Ok(artifacts)

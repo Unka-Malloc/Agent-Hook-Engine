@@ -797,11 +797,18 @@ mod anchored {
                             file.set_permissions(fs::Permissions::from_mode(mode))?;
                         }
                         file.write_all(content.as_bytes())?;
+                        // The bytes must reach disk before the rename
+                        // can claim to have landed — and the directory
+                        // entry must be durable after it — or a crash
+                        // can leave the file's contents and its name
+                        // disagreeing about what the write was.
+                        file.sync_all()?;
                         let renamed =
                             unsafe { renameat(dirfd, tmp_name.as_ptr(), dirfd, name.as_ptr()) };
                         if renamed != 0 {
                             return Err(last());
                         }
+                        dir.sync_all()?;
                         Ok(())
                     })();
                     if outcome.is_err() {
@@ -829,6 +836,9 @@ mod anchored {
         if unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
             return Err(last());
         }
+        // The unlink must be durable before a caller records that the
+        // removal happened — the directory entry syncs with it.
+        dir.sync_all()?;
         Ok(())
     }
 
@@ -846,6 +856,7 @@ mod anchored {
         if unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), AT_REMOVEDIR) } != 0 {
             return Err(last());
         }
+        dir.sync_all()?;
         Ok(())
     }
 }

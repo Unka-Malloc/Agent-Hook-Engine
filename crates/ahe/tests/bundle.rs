@@ -1959,3 +1959,117 @@ fn a_merge_rewriting_the_same_slot_conflicts() {
     let error = install_bundle(home.path(), &ancestor).expect_err("ancestor must refuse");
     assert!(matches!(error, InstallError::Conflicts(_)), "{error}");
 }
+
+#[test]
+fn a_parked_revert_intent_resolves_against_the_retrys_restore_target() {
+    // A retry's rollback restores the bytes *it* observed before
+    // writing — which a host edit may have moved past the baseline the
+    // first install recorded. A crash after that restore but before the
+    // journal settles leaves `reverting` holding the retry's own
+    // `revertBaseline`: live bytes equal to it prove the revert
+    // completed, and the claim drops instead of "restoring" the stale
+    // first baseline over the host's newer content.
+    let home = TempHome::new("reverting-retry-baseline");
+    let before = "{\n  \"hooks\": {\"Stop\": []}\n}\n";
+    home.write(".claude/settings.json", before);
+    let manifest = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &manifest).expect("install");
+    let committed = home.path().join(".ahe/bundles/a4aa-core.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(&committed, home.path().join(".ahe/pending/a4aa-core.json")).unwrap();
+
+    // The retry's pre-write view already carried a host SessionStart
+    // hook — its restore target is not the first install's baseline —
+    // and the crash lands after the restore put those bytes back.
+    let retry_baseline = "{\n  \"hooks\": {\"Stop\": [], \"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"user.sh\"}]}]}\n}\n";
+    record["artifacts"][0]["applied"] = serde_json::json!("reverting");
+    record["artifacts"][0]["revertBaseline"] = serde_json::json!(retry_baseline);
+    home.write_engine(
+        ".ahe/pending/a4aa-core.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    home.write(".claude/settings.json", retry_baseline);
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert!(
+        report.restored.is_empty() && report.removed.is_empty(),
+        "the retry's own baseline proves the revert completed: {report:?}"
+    );
+    assert_eq!(home.read(".claude/settings.json"), retry_baseline);
+}
+
+#[test]
+fn a_parked_revert_intent_on_foreign_bytes_follows_the_write_mode() {
+    // A completed rollback drops a whole-file claim once a newer writer
+    // replaced its bytes — a parked `reverting` mark resolves the same
+    // way: foreign live bytes prove the Create content is gone, so the
+    // claim drops rather than surviving on a readable replacement.
+    let home = TempHome::new("reverting-foreign-create");
+    let mut manifest = bundle("kit", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extra.txt"),
+        content: "engine\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+    let committed = home.path().join(".ahe/bundles/kit.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(&committed, home.path().join(".ahe/pending/kit.json")).unwrap();
+    for artifact in record["artifacts"].as_array_mut().unwrap() {
+        if artifact["path"] == "extra.txt" {
+            artifact["applied"] = serde_json::json!("reverting");
+        }
+    }
+    home.write_engine(
+        ".ahe/pending/kit.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    home.write("extra.txt", "user\n");
+    let report = uninstall_bundle(home.path(), "kit").expect("uninstall");
+    assert_eq!(
+        home.read("extra.txt"),
+        "user\n",
+        "the replacement a reverted whole-file write never owned survives: {report:?}"
+    );
+}
+
+#[test]
+fn a_reverted_pending_record_does_not_block_a_peer_bundle() {
+    // A pending journal whose mark resolved `Unwritten` — a reverted
+    // write — owns nothing on disk. Conflict checks read the resolved
+    // state: the peer's merge onto the same path installs unimpeded.
+    let home = TempHome::new("unwritten-pending-peer");
+    let before = "{\n  \"hooks\": {\"Stop\": []}\n}\n";
+    home.write(".claude/settings.json", before);
+    let first = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &first).expect("install first");
+    // Park the ledger as a pending journal whose revert already
+    // resolved — the file is back at baseline, the mark is Unwritten.
+    let mut record: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join(".ahe/bundles/first.json")).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(home.path().join(".ahe/bundles/first.json")).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    record["artifacts"][0]["applied"] = serde_json::json!("unwritten");
+    home.write_engine(
+        ".ahe/pending/first.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    home.write(".claude/settings.json", before);
+
+    let second = bundle("second", &["claude"], vec![hook(HookEvent::Stop, "b.sh")]);
+    install_bundle(home.path(), &second)
+        .expect("a resolved-empty pending journal owns nothing to conflict over");
+    assert!(
+        home.exists(".ahe/bundles/second.json"),
+        "second committed its ledger"
+    );
+}
