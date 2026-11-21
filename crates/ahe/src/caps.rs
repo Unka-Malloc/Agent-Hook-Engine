@@ -185,17 +185,24 @@ const CURSOR_CONTEXT: &[(HookEvent, Support)] = &[
 ];
 
 /// Codex's documented `hookSpecificOutput.additionalContext` events —
-/// sessionStart and userPromptSubmit (codex hooks reference).
+/// the prompt/session seams and the tool/subagent lifecycle points all
+/// consume it (codex hooks reference).
 const CODEX_CONTEXT: &[(HookEvent, Support)] = &[
     (HookEvent::SessionStart, S),
     (HookEvent::UserPromptSubmit, S),
+    (HookEvent::PreToolUse, S),
+    (HookEvent::PostToolUse, S),
+    (HookEvent::SubagentStart, S),
 ];
 
-/// Copilot's documented `additionalContext` events — sessionStart and
-/// subagentStart accept it at the top level of the response; every
-/// other event's output contract is unprobed or absent.
-const COPILOT_CONTEXT: &[(HookEvent, Support)] =
-    &[(HookEvent::SessionStart, S), (HookEvent::SubagentStart, S)];
+/// Copilot's documented `additionalContext` events — sessionStart,
+/// subagentStart and postToolUse accept it at the top level of the
+/// response; every other event's output contract is unprobed or absent.
+const COPILOT_CONTEXT: &[(HookEvent, Support)] = &[
+    (HookEvent::SessionStart, S),
+    (HookEvent::SubagentStart, S),
+    (HookEvent::PostToolUse, S),
+];
 
 // Devin: official lifecycle docs list eight events.
 const DEVIN_EVENTS: &[(HookEvent, Support)] = &[

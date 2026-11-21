@@ -2300,9 +2300,14 @@ mod tests {
             "-c".into(),
             format!("sleep 60 & echo $! > {}; wait", marker.display()).into(),
         ];
+        // The budget needs headroom over process setup — spawn latency
+        // eats into the same countdown, and a budget sized to the child
+        // alone can expire before the shell ever forks its descendant.
+        // The descendant sleeps a full minute: a group kill that is not
+        // delivered fails this test by orders of magnitude.
         let p = prog(vec![Step::Run {
             argv,
-            timeout_ms: Some(300),
+            timeout_ms: Some(900),
             capture: None,
         }]);
         let mut s = State::default();
@@ -2310,12 +2315,22 @@ mod tests {
         assert!(!r.violations.is_empty());
         let pid = std::fs::read_to_string(&marker).expect("descendant pid");
         // kill(pid, 0) probes existence without signalling: the descendant
-        // must be gone, not just unreachable through the dead child's pipe.
-        let alive = std::process::Command::new("/bin/sh")
-            .args(["-c", &format!("kill -0 {} 2>/dev/null", pid.trim())])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
+        // must be gone, not just unreachable through the dead child's
+        // pipe. Process death settles asynchronously after the group
+        // kill — give the kernel a bounded window to reap before judging.
+        let pid = pid.trim().to_owned();
+        let mut alive = false;
+        for _ in 0..20 {
+            alive = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         let _ = std::fs::remove_file(&marker);
         assert!(!alive, "descendant {pid} outlived the timed-out child");
     }

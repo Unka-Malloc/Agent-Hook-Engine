@@ -92,12 +92,14 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
             .unwrap_or(Support::Unknown)
     };
     // Context reaches the wire where the event's contract documents a
-    // channel — or, on antigravity's PreToolUse, folded into the
-    // decision's `reason`, a slot that exists only alongside a ruling.
+    // channel — or, on antigravity's PreToolUse and Stop, folded into
+    // the decision's `reason`, a slot that exists only alongside a
+    // ruling (Stop's Block maps to the host's continue decision; its
+    // Approve/"stop" form carries no reason slot).
     let context_reachable = caps.context_support(ev) == Support::Supported
         || (caps.family == "antigravity"
-            && ev == HookEvent::PreToolUse
-            && rsp.decision != Decision::None);
+            && ((ev == HookEvent::PreToolUse && rsp.decision != Decision::None)
+                || (ev == HookEvent::Stop && rsp.decision == Decision::Block)));
     let mut refused = Vec::new();
     for k in used_kinds(rsp) {
         // A delivered allow/deny rides the event's own decision object

@@ -805,21 +805,19 @@ fn reconcile_intents(root: &Path, ledger: &mut Ledger) {
 /// Fold a pending journal's evidence into the committed ledger the
 /// retry or uninstall starts from. A reinstall's writes prove ownership
 /// the first ledger lacks: the more-proven `applied` mark wins
-/// (`Written` over `Unwritten`/`Unknown`), contributions union so an
-/// earlier attempt's surviving entries stay owned, the committed
-/// `original` stays the restore anchor — it is the earliest observed
-/// baseline — and a pending artifact the committed record never had
-/// joins as its own evidence.
+/// (`Written` over `Unwritten`/`Unknown`) — but *evidence* moves only
+/// with proof. Contributions and recorded write bytes union solely from
+/// a journal write that reconciles `Written`: a mark that stayed
+/// `Unknown`/`Unwritten` proves nothing, so its claimed additions —
+/// which may be a user's own entries — are never promoted. When the
+/// journal establishes ownership for the first time, the baseline
+/// belongs to that write (`original` from its observed pre-write state,
+/// including an absent file): the committed record's older baseline
+/// describes a file this write never touched. And a pending artifact
+/// the committed record never had joins only when its own mark is
+/// proven — an unproven claim has nothing to undo.
 fn merge_pending_evidence(ledger: &mut Ledger, pending: &Ledger) {
     for park in &pending.artifacts {
-        let Some(record) = ledger
-            .artifacts
-            .iter_mut()
-            .find(|record| record.path == park.path)
-        else {
-            ledger.artifacts.push(park.clone());
-            continue;
-        };
         let rank = |applied: &Option<AppliedOwnership>| match applied {
             // A committed ledger's absent field implies ownership the
             // same way `Written` does.
@@ -828,16 +826,32 @@ fn merge_pending_evidence(ledger: &mut Ledger, pending: &Ledger) {
             Some(AppliedOwnership::Unwritten) => 1,
             Some(AppliedOwnership::Unknown) => 0,
         };
+        let proven = park.applied.is_none() || park.applied == Some(AppliedOwnership::Written);
+        let Some(record) = ledger
+            .artifacts
+            .iter_mut()
+            .find(|record| record.path == park.path)
+        else {
+            if proven {
+                ledger.artifacts.push(park.clone());
+            }
+            continue;
+        };
+        let record_proven = rank(&record.applied) == 3;
         if rank(&park.applied) > rank(&record.applied) {
             record.applied = park.applied;
         }
-        record.contributions =
-            union_contributions(&record.contributions, park.contributions.as_ref());
-        if record.original.is_none() {
-            record.original = park.original.clone();
-        }
-        if park.written.is_some() {
-            record.written = park.written.clone();
+        if proven {
+            record.contributions =
+                union_contributions(&record.contributions, park.contributions.as_ref());
+            // First-time ownership takes this write's baseline — an
+            // earlier `original` belongs to bytes the engine never wrote.
+            if !record_proven {
+                record.original = park.original.clone();
+            }
+            if park.written.is_some() {
+                record.written = park.written.clone();
+            }
         }
     }
 }
@@ -856,7 +870,7 @@ fn parse_ledger(text: &str, name: &str) -> Result<Ledger, String> {
 /// A pending record left by an install that never committed — the crash
 /// baseline a retry resumes from and an uninstall can still undo. Same
 /// provenance contract as a committed ledger.
-fn load_pending(root: &Path, name: &str) -> io::Result<Option<Ledger>> {
+fn load_pending_raw(root: &Path, name: &str) -> io::Result<Option<Ledger>> {
     let relative = pending_relative(name);
     let text = match read_ledger_record(root, &relative)? {
         LedgerRead::Missing => return Ok(None),
@@ -882,6 +896,16 @@ fn load_pending(root: &Path, name: &str) -> io::Result<Option<Ledger>> {
             reconcile_intents(root, &mut ledger);
             Some(ledger)
         })
+}
+
+/// A pending record's marks must be reconciled wherever it is consumed —
+/// the journal merge reads proof, not raw marks.
+fn load_pending(root: &Path, name: &str) -> io::Result<Option<Ledger>> {
+    let ledger = load_pending_raw(root, name)?;
+    Ok(ledger.map(|mut ledger| {
+        reconcile_intents(root, &mut ledger);
+        ledger
+    }))
 }
 
 // ------------------------------- install ----------------------------------
@@ -1054,40 +1078,10 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         } else if let Some(pending) = pending.filter(|_| resume) {
             pending
         } else {
-            let mut artifacts = Vec::with_capacity(plan.artifacts.len());
-            for (index, artifact) in plan.artifacts.iter().enumerate() {
-                let state = &states[index];
-                let original = match &state.read {
-                    Ok(original) => original.clone(),
-                    Err(source) => {
-                        return Err(InstallError::Read {
-                            path: root.join(&artifact.path),
-                            source: io::Error::new(source.kind(), source.to_string()),
-                        })
-                    }
-                };
-                artifacts.push(LedgerArtifact {
-                    path: artifact.path.to_string_lossy().into_owned(),
-                    mode: artifact.mode.clone(),
-                    fragment: artifact.content.clone(),
-                    original: original.clone(),
-                    written: None,
-                    contributions: contributions(
-                        &artifact.mode,
-                        &artifact.content,
-                        original.as_deref(),
-                        state.doc.as_ref(),
-                    ),
-                    // Explicitly unproven at park time — distinct from a
-                    // legacy record's absent field, which a committed
-                    // ledger reads as implicit ownership.
-                    applied: Some(AppliedOwnership::Unknown),
-                });
-            }
             let ledger = Ledger {
                 schema: LEDGER_SCHEMA.to_owned(),
                 name: bundle.name.clone(),
-                artifacts,
+                artifacts: attempt_artifacts(root, &plan, &states)?,
                 // Install-time provenance — the manifest's declared extras —
                 // so uninstall can refuse an extra-artifact record this
                 // install could never have produced.
@@ -1126,11 +1120,24 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             ledger
         };
 
-        // The reinstall journal parks before the first write for the
-        // same crash-window reason the first install's record does: a
-        // stop mid-apply leaves ownership marks the retry reconciles
-        // against the committed ledger instead of losing every write
-        // the interrupted reinstall made.
+        // The reinstall journal is a per-attempt record parked before the
+        // first write — the same crash-window reason the first install's
+        // record parks — but it is *not* the committed evidence: marks,
+        // baselines and contributions it records describe this apply and
+        // merge into established ownership only after each write proves
+        // itself (`merge_pending_evidence`). Parking the committed record
+        // would let an interrupted delta silently rewrite established
+        // ownership.
+        let mut journal = if reinstalled {
+            Some(Ledger {
+                schema: LEDGER_SCHEMA.to_owned(),
+                name: bundle.name.clone(),
+                artifacts: attempt_artifacts(root, &plan, &states)?,
+                extras: ledger.extras.clone(),
+            })
+        } else {
+            None
+        };
         if reinstalled {
             crate::eval::private_dir(&root.join(PENDING_DIR)).map_err(|source| {
                 InstallError::Ledger {
@@ -1139,7 +1146,8 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                     unrestored: Vec::new(),
                 }
             })?;
-            write_confined(root, &pending_relative(&bundle.name), &ledger_text(&ledger)).map_err(
+            let journal = journal.as_ref().expect("built for reinstall");
+            write_confined(root, &pending_relative(&bundle.name), &ledger_text(journal)).map_err(
                 |source| InstallError::Ledger {
                     path: pending_file.clone(),
                     source,
@@ -1158,8 +1166,13 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         // parked shadow the commit reconciles. A persist failure rolls
         // the apply back like a write failure — unrecorded writes are
         // exactly what this closes.
+        // The journal target: a reinstall writes its per-attempt record,
+        // keeping established ownership in `ledger` untouched until the
+        // apply's proven deltas merge below; first installs and resumes
+        // journal straight onto the pending record itself.
+        let record_ledger = journal.as_mut().unwrap_or(&mut ledger);
         let mut on_applied = |applied: &Applied, stage: WriteStage| -> io::Result<()> {
-            let Some(record) = ledger
+            let Some(record) = record_ledger
                 .artifacts
                 .iter_mut()
                 .find(|a| a.path == applied.relative.to_string_lossy())
@@ -1185,7 +1198,11 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 doc.as_ref(),
             );
             record.original = applied.original.clone();
-            write_confined(root, &pending_relative(&bundle.name), &ledger_text(&ledger))
+            write_confined(
+                root,
+                &pending_relative(&bundle.name),
+                &ledger_text(record_ledger),
+            )
         };
         let apply = match apply_plan_prepared(root, &plan, &states, &mut on_applied) {
             // The registered baseline drifted between read and apply —
@@ -1444,6 +1461,47 @@ fn union_contributions(established: &Option<Value>, added: Option<&Value>) -> Op
         (a, None) => a.clone(),
         (None, b) => b.cloned(),
     }
+}
+
+/// The unproven record of one apply attempt: every planned artifact with
+/// the baseline this attempt observed and the delta it alone would add,
+/// marked `Unknown` until a journal write proves the file landed.
+fn attempt_artifacts(
+    root: &Path,
+    plan: &InstallationPlan,
+    states: &[PreparedTarget],
+) -> Result<Vec<LedgerArtifact>, InstallError> {
+    let mut artifacts = Vec::with_capacity(plan.artifacts.len());
+    for (index, artifact) in plan.artifacts.iter().enumerate() {
+        let state = &states[index];
+        let original = match &state.read {
+            Ok(original) => original.clone(),
+            Err(source) => {
+                return Err(InstallError::Read {
+                    path: root.join(&artifact.path),
+                    source: io::Error::new(source.kind(), source.to_string()),
+                })
+            }
+        };
+        artifacts.push(LedgerArtifact {
+            path: artifact.path.to_string_lossy().into_owned(),
+            mode: artifact.mode.clone(),
+            fragment: artifact.content.clone(),
+            original: original.clone(),
+            written: None,
+            contributions: contributions(
+                &artifact.mode,
+                &artifact.content,
+                original.as_deref(),
+                state.doc.as_ref(),
+            ),
+            // Explicitly unproven at park time — distinct from a legacy
+            // record's absent field, which a committed ledger reads as
+            // implicit ownership.
+            applied: Some(AppliedOwnership::Unknown),
+        });
+    }
+    Ok(artifacts)
 }
 
 /// What of `fragment` the merge added on top of `original` — `None` when

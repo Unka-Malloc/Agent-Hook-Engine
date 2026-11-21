@@ -1196,6 +1196,140 @@ fn a_conflicts_preview_reports_a_different_pending_plan() {
 }
 
 #[test]
+fn a_reinstall_unions_the_delta_onto_established_ownership() {
+    // Install contributes two entries to one document; a user removes
+    // one; a reinstall re-adds it. The ledger must keep the first
+    // install's proven contributions and union the retry's delta —
+    // replacing the set with the delta would uninstall half the engine's
+    // own entries.
+    let home = TempHome::new("reinstall-union");
+    let bundle = bundle(
+        "kit",
+        &["claude"],
+        vec![
+            hook(HookEvent::Stop, "a.sh"),
+            hook(HookEvent::SessionStart, "b.sh"),
+        ],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&home.read(".claude/settings.json")).unwrap();
+    doc["hooks"].as_object_mut().unwrap().remove("SessionStart");
+    home.write(
+        ".claude/settings.json",
+        &serde_json::to_string_pretty(&doc).unwrap(),
+    );
+
+    install_bundle(home.path(), &bundle).expect("reinstall");
+    uninstall_bundle(home.path(), "kit").expect("uninstall");
+    assert!(
+        !home.exists(".claude/settings.json"),
+        "every proven contribution is removed: {}",
+        home.read(".claude/settings.json")
+    );
+}
+
+#[test]
+fn an_unproven_journal_claim_never_strips_user_entries() {
+    // A journal mark that reconciles `Unknown` proves nothing — the
+    // contributions it claims may be a user's own entries, and unioning
+    // them into the committed record would uninstall those entries.
+    let home = TempHome::new("unproven-journal");
+    let bundle = bundle("kit", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &bundle).expect("install");
+    let committed = home.path().join(".ahe/bundles/kit.json");
+    let mut journal: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    // The interrupted attempt parked intent for a write that never
+    // landed — the live file carries the user's later edit instead.
+    journal["artifacts"][0]["applied"] = serde_json::json!("intent");
+    journal["artifacts"][0]["original"] = serde_json::json!(home.read(".claude/settings.json"));
+    journal["artifacts"][0]["written"] = serde_json::json!("{never landed}");
+    // ...and its claimed contribution list names the user's own entry.
+    journal["artifacts"][0]["contributions"]["hooks"]["UserPromptSubmit"] =
+        serde_json::json!([{"command": "user.sh"}]);
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    home.write_engine(".ahe/pending/kit.json", &journal.to_string());
+    // The user's edit lands after the intent — neither baseline nor
+    // recorded write, so the mark reconciles `Unknown`.
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&home.read(".claude/settings.json")).unwrap();
+    doc["hooks"].as_object_mut().unwrap().insert(
+        "UserPromptSubmit".to_owned(),
+        serde_json::json!([{"command": "user.sh"}]),
+    );
+    home.write(
+        ".claude/settings.json",
+        &serde_json::to_string_pretty(&doc).unwrap(),
+    );
+
+    uninstall_bundle(home.path(), "kit").expect("uninstall");
+    let after: serde_json::Value =
+        serde_json::from_str(&home.read(".claude/settings.json")).unwrap();
+    assert!(
+        after["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "the user's entry survives: {after}"
+    );
+    assert!(
+        after["hooks"].get("Stop").is_none()
+            || after["hooks"]["Stop"]
+                .as_array()
+                .is_some_and(|a| a.is_empty()),
+        "the engine's contribution is removed: {after}"
+    );
+}
+
+#[test]
+fn a_first_proven_reinstall_write_restores_to_its_own_baseline() {
+    // First install found a host-supplied artifact already matching —
+    // Unwritten, baseline = the host bytes. The host deletes it; a
+    // reinstall recreates it and crashes before commit. The journal's
+    // write is the first proven ownership, so its own baseline — an
+    // absent file — is the restore anchor, not the stale host bytes.
+    let home = TempHome::new("journal-baseline");
+    home.write("extra.txt", "declared\n");
+    let mut manifest = bundle("kit", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extra.txt"),
+        content: "declared\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+    let ledger: serde_json::Value =
+        serde_json::from_str(&home.read(".ahe/bundles/kit.json")).unwrap();
+    let extra = ledger["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|a| a["path"] == "extra.txt")
+        .expect("extra artifact");
+    assert_eq!(
+        ledger["artifacts"][extra]["applied"],
+        serde_json::json!("unwritten"),
+        "the matching host file was never claimed"
+    );
+
+    // The interrupted reinstall: host deleted the file, the attempt
+    // recreated it, the journal proves the write — crash before commit.
+    fs::remove_file(home.path().join("extra.txt")).unwrap();
+    let mut journal = ledger.clone();
+    journal["artifacts"][extra]["applied"] = serde_json::json!("written");
+    journal["artifacts"][extra]["original"] = serde_json::Value::Null;
+    journal["artifacts"][extra]["written"] = serde_json::json!("declared\n");
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    home.write_engine(".ahe/pending/kit.json", &journal.to_string());
+    home.write("extra.txt", "declared\n");
+
+    uninstall_bundle(home.path(), "kit").expect("uninstall");
+    assert!(
+        !home.exists("extra.txt"),
+        "the engine-created file is removed, not restored to foreign bytes"
+    );
+}
+
+#[test]
 fn a_baseline_drift_before_apply_reregisters_the_pending_record() {
     let home = TempHome::new("drift-reregister");
     home.write(

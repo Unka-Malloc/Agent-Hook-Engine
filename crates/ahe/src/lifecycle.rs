@@ -909,10 +909,14 @@ fn claim_guard(
             // `1` differ, so two distinct idempotency dimensions can
             // never share a quota. Short keys ride the filename
             // injectively; a longer key takes a digest slot that records
-            // the full key and chains on a foreign occupant.
+            // the full key and chains on a foreign occupant. The `.`
+            // after `base` is namespace, not decoration: no encoded
+            // component can produce one, so a positional guard's
+            // `{base}.once` can never collide with a keyed slot the way
+            // a `-`-joined name could.
             let typed = key.to_string();
             let encoded = eval::encode_component(&typed);
-            let name = format!("{base}-{encoded}.once");
+            let name = format!("{base}.{encoded}.once");
             // The injective name wins only when the whole filename fits a
             // 255-byte component *and* the encoding kept the full key —
             // a `%k` digest form is distinguishable but carries no proof,
@@ -941,7 +945,7 @@ fn claim_guard(
                 let head_len = 255usize
                     .saturating_sub(3 + typed.len().to_string().len() + 32 + suffix.len() + 5);
                 let name = format!(
-                    "{}-k{}-{:032x}{suffix}.once",
+                    "{}.k{}-{:032x}{suffix}.once",
                     &base[..base.len().min(head_len)],
                     typed.len(),
                     fnv1a_128(typed.as_bytes())
@@ -2943,7 +2947,7 @@ mod tests {
         // slot lands: same name, different proof line.
         let typed = json!("k".repeat(400)).to_string();
         let name = format!(
-            "{}-k{}-{:032x}.once",
+            "{}.k{}-{:032x}.once",
             token_base(&spec),
             typed.len(),
             eval::fnv1a_128(typed.as_bytes())
@@ -2974,6 +2978,67 @@ mod tests {
         );
         let body = std::fs::read_to_string(&marker).expect("marker");
         assert_eq!(body.lines().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyed_and_positional_guard_names_never_share_a_slot() {
+        // A keyed digest slot is `{base}.k<len>-<digest>.once` — the `.`
+        // no encoded component can produce — so a positional binding
+        // literally named `hook-k<len>-<digest>` claims `{base2}.once`,
+        // not the key's slot.
+        let dir = std::env::temp_dir().join(format!("ahe-namespace-{}", std::process::id()));
+        let marker = dir.join("marker");
+        let make = |name: &str, guard: Guard, echo: &str| Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                guard,
+                ..binding(
+                    name,
+                    HookEvent::Stop,
+                    Reaction::Command {
+                        command: format!("echo {echo} >> {}", marker.display()),
+                    },
+                )
+            },
+        };
+        let keyed = make(
+            "hook",
+            Guard::OncePer {
+                key: Expr::Payload {
+                    path: "k".to_owned(),
+                },
+            },
+            "keyed",
+        );
+        let typed = json!("k".repeat(400)).to_string();
+        // The exact basename the keyed binding's digest slot derives —
+        // as a positional binding name.
+        let positional = make(
+            &format!(
+                "hook-k{}-{:032x}",
+                typed.len(),
+                eval::fnv1a_128(typed.as_bytes())
+            ),
+            Guard::OncePerSession,
+            "positional",
+        );
+        let payload = json!({"k": "k".repeat(400)});
+        assert!(fire(&keyed, &payload, "s1", None).fired);
+        assert!(
+            fire(&positional, &payload, "s1", None).fired,
+            "a positional guard must not inherit the keyed slot's claim"
+        );
+        assert_eq!(
+            fire(&positional, &payload, "s1", None).skipped,
+            Some(Skip::Guarded),
+            "its own claim does guard a second delivery"
+        );
+        let body = std::fs::read_to_string(&marker).expect("marker");
+        assert_eq!(body.lines().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
