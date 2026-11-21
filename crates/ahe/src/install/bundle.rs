@@ -842,11 +842,19 @@ fn merge_pending_evidence(ledger: &mut Ledger, pending: &Ledger) {
             record.applied = park.applied;
         }
         if proven {
-            record.contributions =
-                union_contributions(&record.contributions, park.contributions.as_ref());
-            // First-time ownership takes this write's baseline — an
-            // earlier `original` belongs to bytes the engine never wrote.
-            if !record_proven {
+            // Established ownership unions the journal's delta. An
+            // unproven record's contributions are only a projection of
+            // the plan — the first proven write replaces them with the
+            // delta it demonstrably added, so a user's own entries are
+            // never promoted into ownership.
+            if record_proven {
+                record.contributions =
+                    union_contributions(&record.contributions, park.contributions.as_ref());
+            } else {
+                record.contributions = park.contributions.clone();
+                // First-time ownership takes this write's baseline — an
+                // earlier `original` belongs to bytes the engine never
+                // wrote.
                 record.original = park.original.clone();
             }
             if park.written.is_some() {
@@ -1120,24 +1128,13 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             ledger
         };
 
-        // The reinstall journal is a per-attempt record parked before the
-        // first write — the same crash-window reason the first install's
-        // record parks — but it is *not* the committed evidence: marks,
-        // baselines and contributions it records describe this apply and
-        // merge into established ownership only after each write proves
-        // itself (`merge_pending_evidence`). Parking the committed record
-        // would let an interrupted delta silently rewrite established
-        // ownership.
-        let mut journal = if reinstalled {
-            Some(Ledger {
-                schema: LEDGER_SCHEMA.to_owned(),
-                name: bundle.name.clone(),
-                artifacts: attempt_artifacts(root, &plan, &states)?,
-                extras: ledger.extras.clone(),
-            })
-        } else {
-            None
-        };
+        // The reinstall journal parks before the first write for the
+        // same crash-window reason the first install's record does — and
+        // it parks the *layered* record: established evidence merged in
+        // above, per-attempt marks layered on by the callback below. A
+        // parked fresh-attempt record would strand an earlier
+        // interrupted attempt's proven writes — evidence recovered in
+        // memory but never persisted again.
         if reinstalled {
             crate::eval::private_dir(&root.join(PENDING_DIR)).map_err(|source| {
                 InstallError::Ledger {
@@ -1146,8 +1143,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                     unrestored: Vec::new(),
                 }
             })?;
-            let journal = journal.as_ref().expect("built for reinstall");
-            write_confined(root, &pending_relative(&bundle.name), &ledger_text(journal)).map_err(
+            write_confined(root, &pending_relative(&bundle.name), &ledger_text(&ledger)).map_err(
                 |source| InstallError::Ledger {
                     path: pending_file.clone(),
                     source,
@@ -1166,43 +1162,68 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         // parked shadow the commit reconciles. A persist failure rolls
         // the apply back like a write failure — unrecorded writes are
         // exactly what this closes.
-        // The journal target: a reinstall writes its per-attempt record,
-        // keeping established ownership in `ledger` untouched until the
-        // apply's proven deltas merge below; first installs and resumes
-        // journal straight onto the pending record itself.
-        let record_ledger = journal.as_mut().unwrap_or(&mut ledger);
         let mut on_applied = |applied: &Applied, stage: WriteStage| -> io::Result<()> {
-            let Some(record) = record_ledger
+            let Some(record) = ledger
                 .artifacts
                 .iter_mut()
                 .find(|a| a.path == applied.relative.to_string_lossy())
             else {
                 return Ok(());
             };
-            record.applied = Some(match stage {
-                WriteStage::Intent => AppliedOwnership::Intent,
-                WriteStage::Landed => AppliedOwnership::Written,
-            });
-            // The intent record carries the bytes about to be written:
-            // a resume reconciling `Intent` can prove the write landed
-            // instead of claiming whatever foreign bytes it finds.
-            record.written = Some(applied.written.clone());
-            let doc = applied
-                .original
-                .as_deref()
-                .and_then(|text| parse_document(text).ok());
-            record.contributions = contributions(
-                &record.mode,
-                &record.fragment,
-                applied.original.as_deref(),
-                doc.as_ref(),
-            );
-            record.original = applied.original.clone();
-            write_confined(
-                root,
-                &pending_relative(&bundle.name),
-                &ledger_text(record_ledger),
-            )
+            match stage {
+                // A rolled-back write owns nothing: drop the proof so a
+                // later file carrying the same bytes — whoever wrote it —
+                // is never claimed. Evidence stays for writes the
+                // rollback could not revert (they never reach this arm).
+                WriteStage::Reverted => {
+                    record.applied = Some(AppliedOwnership::Unwritten);
+                    record.written = None;
+                }
+                // Landed after this attempt's own Intent: the per-attempt
+                // fields were set at the intent stage — only the mark
+                // upgrades.
+                WriteStage::Landed if record.applied == Some(AppliedOwnership::Intent) => {
+                    record.applied = Some(AppliedOwnership::Written);
+                }
+                _ => {
+                    // Prior evidence decides how this write's proof lands:
+                    // established ownership unions the new delta onto what
+                    // earlier writes proved and keeps the earliest restore
+                    // baseline; an unproven record's contributions are a
+                    // *projection*, not proof — the first proven write
+                    // replaces them with the delta it demonstrably added
+                    // and adopts the baseline it actually observed.
+                    let proven = matches!(record.applied, None | Some(AppliedOwnership::Written));
+                    record.applied = Some(match stage {
+                        WriteStage::Intent => AppliedOwnership::Intent,
+                        WriteStage::Landed => AppliedOwnership::Written,
+                        WriteStage::Reverted => unreachable!("handled"),
+                    });
+                    // The intent record carries the bytes about to be
+                    // written: a resume reconciling `Intent` can prove the
+                    // write landed instead of claiming whatever foreign
+                    // bytes it finds.
+                    record.written = Some(applied.written.clone());
+                    let doc = applied
+                        .original
+                        .as_deref()
+                        .and_then(|text| parse_document(text).ok());
+                    let delta = contributions(
+                        &record.mode,
+                        &record.fragment,
+                        applied.original.as_deref(),
+                        doc.as_ref(),
+                    );
+                    if proven {
+                        record.contributions =
+                            union_contributions(&record.contributions, delta.as_ref());
+                    } else {
+                        record.contributions = delta;
+                        record.original = applied.original.clone();
+                    }
+                }
+            }
+            write_confined(root, &pending_relative(&bundle.name), &ledger_text(&ledger))
         };
         let apply = match apply_plan_prepared(root, &plan, &states, &mut on_applied) {
             // The registered baseline drifted between read and apply —
@@ -1225,74 +1246,11 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         for artifact in &mut ledger.artifacts {
             let target = root.join(&artifact.path);
             artifact.applied = if apply.changed.contains(&target) {
-                // A resumed merge owns only what this apply demonstrably
-                // added: entries a user (or any writer) merged between the
-                // crash and the retry sit inside the parked record's
-                // contribution list but were never the engine's —
-                // recompute against the bytes this attempt found so
-                // uninstall removes our additions, not theirs. The same
-                // baseline serves a reinstall: a hook the first install
-                // found already present recorded an empty contribution,
-                // so the rewrite's newly owned changes must be added —
-                // unioned onto the evidence earlier writes proved, not
-                // replacing it — or uninstall leaves the hook behind.
-                if resume || reinstalled {
-                    let relative = PathBuf::from(&artifact.path);
-                    if let Some((_, original, _)) = apply
-                        .originals
-                        .iter()
-                        .find(|(path, _, _)| path == &relative)
-                    {
-                        let doc = original
-                            .as_deref()
-                            .and_then(|text| parse_document(text).ok());
-                        let owned = contributions(
-                            &artifact.mode,
-                            &artifact.fragment,
-                            original.as_deref(),
-                            doc.as_ref(),
-                        );
-                        if resume {
-                            // The parked record's contributions describe
-                            // what earlier writes proved — unioning the
-                            // retry's newly owned entries keeps both; a
-                            // replacement would drop an entry the first
-                            // attempt added that the retry never rewrote.
-                            artifact.contributions =
-                                union_contributions(&artifact.contributions, owned.as_ref());
-                            // The parked attempt's recorded original is
-                            // stale once a retry proved *it* wrote the
-                            // file: bytes merged between the attempts (a
-                            // user's edit) belong to the retry's baseline,
-                            // and restoring the parked original would
-                            // erase them.
-                            artifact.original = original.clone();
-                        } else {
-                            // A reinstall keeps the first install's
-                            // baseline while ownership is already proven —
-                            // the restore anchor for the whole continuous
-                            // install. When this rewrite is the first
-                            // provable ownership (a Create that matched on
-                            // first install recorded the foreign bytes as
-                            // `original`), the baseline belongs to this
-                            // write instead — restoring stale foreign
-                            // bytes would resurrect a file the user
-                            // deleted since.
-                            let proven = artifact.applied == Some(AppliedOwnership::Written)
-                                || artifact
-                                    .contributions
-                                    .as_ref()
-                                    .is_some_and(|c| c != &Value::Object(Map::new()));
-                            if !proven {
-                                artifact.original = original.clone();
-                            }
-                            artifact.contributions =
-                                union_contributions(&artifact.contributions, owned.as_ref());
-                        }
-                    }
-                }
+                // The apply callback already layered this attempt's
+                // proven delta onto established evidence — the final
+                // mark is all that remains to record.
                 Some(AppliedOwnership::Written)
-            } else if resume {
+            } else if resume && !reinstalled {
                 // Unprovable only where the record carries no evidence —
                 // a committed ledger a crash returned to pending still
                 // knows its apply wrote the file.

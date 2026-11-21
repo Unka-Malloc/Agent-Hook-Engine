@@ -183,6 +183,10 @@ pub(crate) fn prepare_targets(root: &Path, plan: &InstallationPlan) -> Vec<Prepa
 pub(crate) enum WriteStage {
     Intent,
     Landed,
+    /// A landed write rollback just reverted: the journal must drop the
+    /// proof so a stale `Written` cannot later claim a file that now
+    /// belongs to whoever wrote the matching bytes next.
+    Reverted,
 }
 
 /// Apply every artifact under `root`, restoring already-written files if a
@@ -256,6 +260,7 @@ pub(crate) fn apply_plan_prepared(
                     source,
                 },
                 &applied,
+                on_applied,
             )
         })?;
         let prepared_doc = match prepared.get(index) {
@@ -270,6 +275,7 @@ pub(crate) fn apply_plan_prepared(
                         root,
                         ApplyError::BaselineDrift { path: path.clone() },
                         &applied,
+                        on_applied,
                     ));
                 }
                 // A failed prepared read was already reported by the
@@ -279,7 +285,7 @@ pub(crate) fn apply_plan_prepared(
             None => None,
         };
         let desired = desired_content(existing.as_deref(), prepared_doc, artifact, &path)
-            .map_err(|e| rollback(root, e, &applied))?;
+            .map_err(|e| rollback(root, e, &applied, on_applied))?;
 
         if existing.as_deref() == Some(desired.as_str()) {
             report.unchanged.push(path);
@@ -307,6 +313,7 @@ pub(crate) fn apply_plan_prepared(
                     source,
                 },
                 &applied,
+                on_applied,
             ));
         }
         if let Err(source) = write_confined(root, &artifact.path, &desired) {
@@ -317,6 +324,7 @@ pub(crate) fn apply_plan_prepared(
                     source,
                 },
                 &applied,
+                on_applied,
             ));
         }
         applied.push(record);
@@ -328,6 +336,7 @@ pub(crate) fn apply_plan_prepared(
                     source,
                 },
                 &applied,
+                on_applied,
             ));
         }
         report.changed.push(path);
@@ -957,18 +966,39 @@ pub(crate) fn with_trailing_newline(content: &str) -> String {
     owned
 }
 
-fn rollback(root: &Path, failure: ApplyError, applied: &[Applied]) -> ApplyError {
+fn rollback(
+    root: &Path,
+    failure: ApplyError,
+    applied: &[Applied],
+    on_applied: &mut dyn FnMut(&Applied, WriteStage) -> io::Result<()>,
+) -> ApplyError {
     let originals: Vec<(PathBuf, Option<String>, String)> = applied
         .iter()
         .map(|a| (a.relative.clone(), a.original.clone(), a.written.clone()))
         .collect();
     let failures = restore_originals(root, &originals);
+    // Each write the restore successfully reverted must drop its journal
+    // proof — a `Written` mark outliving the revert would let a later
+    // matching user file be claimed as engine work. Evidence for writes
+    // the restore could not revert is retained: those files still hold
+    // the attempt's bytes. A persist failure here is best-effort — the
+    // stale mark errs toward preserving, not deleting.
+    let reverted: Vec<&Applied> = applied
+        .iter()
+        .filter(|a| !failures.iter().any(|(path, _)| path == &a.relative))
+        .collect();
+    for record in reverted {
+        let _ = on_applied(record, WriteStage::Reverted);
+    }
     if failures.is_empty() {
         failure
     } else {
         ApplyError::Rollback {
             failure: Box::new(failure),
-            restores: failures,
+            restores: failures
+                .into_iter()
+                .map(|(path, message)| format!("{}: {message}", path.display()))
+                .collect(),
         }
     }
 }
@@ -982,9 +1012,15 @@ fn rollback(root: &Path, failure: ApplyError, applied: &[Applied]) -> ApplyError
 /// than guessing.
 pub(crate) fn restore_applied(root: &Path, report: &ApplyReport) -> Vec<String> {
     restore_originals(root, &report.originals)
+        .into_iter()
+        .map(|(path, message)| format!("{}: {message}", path.display()))
+        .collect()
 }
 
-fn restore_originals(root: &Path, originals: &[(PathBuf, Option<String>, String)]) -> Vec<String> {
+fn restore_originals(
+    root: &Path,
+    originals: &[(PathBuf, Option<String>, String)],
+) -> Vec<(PathBuf, String)> {
     let mut failures = Vec::new();
     for (relative, original, written) in originals.iter().rev() {
         // Restore only a file still holding exactly this attempt's
@@ -1008,7 +1044,7 @@ fn restore_originals(root: &Path, originals: &[(PathBuf, Option<String>, String)
             Err(error) => Err(error),
         };
         if let Err(error) = outcome {
-            failures.push(format!("{}: {error}", relative.display()));
+            failures.push((relative.clone(), error.to_string()));
         }
     }
     failures

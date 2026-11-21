@@ -1330,6 +1330,181 @@ fn a_first_proven_reinstall_write_restores_to_its_own_baseline() {
 }
 
 #[test]
+fn a_second_interruption_keeps_the_recovered_proofs() {
+    // A retry merges the previous journal and re-parks the *layered*
+    // record — a second interruption before any write cannot strand the
+    // first journal's proven ownership.
+    let home = TempHome::new("second-interruption");
+    home.write("extra.txt", "declared\n");
+    let mut manifest = bundle("kit", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extra.txt"),
+        content: "declared\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+    let committed: serde_json::Value =
+        serde_json::from_str(&home.read(".ahe/bundles/kit.json")).unwrap();
+    let extra = committed["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|a| a["path"] == "extra.txt")
+        .expect("extra artifact");
+    assert_eq!(
+        committed["artifacts"][extra]["applied"],
+        serde_json::json!("unwritten")
+    );
+
+    // First interruption: a reinstall recreated the deleted file, its
+    // journal proving the write (baseline absent), then crashed.
+    fs::remove_file(home.path().join("extra.txt")).unwrap();
+    let mut journal = committed.clone();
+    journal["artifacts"][extra]["applied"] = serde_json::json!("written");
+    journal["artifacts"][extra]["original"] = serde_json::Value::Null;
+    journal["artifacts"][extra]["written"] = serde_json::json!("declared\n");
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    home.write_engine(".ahe/pending/kit.json", &journal.to_string());
+    home.write("extra.txt", "declared\n");
+
+    // The retry runs to completion — its layered park carried the
+    // recovered proof through, so the committed record knows the file
+    // is engine-owned even though this apply wrote nothing.
+    install_bundle(home.path(), &manifest).expect("retry");
+    uninstall_bundle(home.path(), "kit").expect("uninstall");
+    assert!(
+        !home.exists("extra.txt"),
+        "the recovered write's proof survives the re-park"
+    );
+}
+
+#[test]
+fn a_reinstall_retry_keeps_the_committed_baseline() {
+    // A matching journal must not make a reinstall take the resume
+    // baseline path: the committed record's `original` — absent file —
+    // is the restore anchor, not the file's mid-install contents.
+    let home = TempHome::new("reinstall-baseline");
+    let bundle = bundle(
+        "kit",
+        &["claude"],
+        vec![
+            hook(HookEvent::Stop, "a.sh"),
+            hook(HookEvent::SessionStart, "b.sh"),
+        ],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    // User removes one entry; a reinstall parks its journal, writes the
+    // entry back, then crashes before committing.
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&home.read(".claude/settings.json")).unwrap();
+    doc["hooks"].as_object_mut().unwrap().remove("SessionStart");
+    home.write(
+        ".claude/settings.json",
+        &serde_json::to_string_pretty(&doc).unwrap(),
+    );
+    let journal = fs::read_to_string(home.path().join(".ahe/bundles/kit.json")).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    home.write_engine(".ahe/pending/kit.json", &journal);
+
+    install_bundle(home.path(), &bundle).expect("retry reinstall");
+    uninstall_bundle(home.path(), "kit").expect("uninstall");
+    assert!(
+        !home.exists(".claude/settings.json"),
+        "the engine-created file is removed, not restored to mid-install bytes"
+    );
+}
+
+#[test]
+fn a_first_proven_write_replaces_projected_contributions() {
+    // An unproven mark's contribution list is a *projection* of the plan,
+    // not evidence: the first proven write replaces it with the delta it
+    // demonstrably added, or uninstall would strip user-owned entries the
+    // projection happened to name.
+    let home = TempHome::new("projected-contribs");
+    let bundle = bundle(
+        "kit",
+        &["claude"],
+        vec![
+            hook(HookEvent::Stop, "a.sh"),
+            hook(HookEvent::SessionStart, "b.sh"),
+        ],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    // Committed state as an interrupted first install's resume left it:
+    // unprovable `Unknown` with the plan's projected contributions.
+    let committed = home.path().join(".ahe/bundles/kit.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    for artifact in record["artifacts"].as_array_mut().unwrap() {
+        artifact["applied"] = serde_json::json!("unknown");
+    }
+    home.write_engine(".ahe/bundles/kit.json", &record.to_string());
+    // The user — the file's de-facto owner — removes one entry; the
+    // reinstall writes it back. That write is the first *proven*
+    // ownership and may claim only its own delta.
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&home.read(".claude/settings.json")).unwrap();
+    doc["hooks"].as_object_mut().unwrap().remove("SessionStart");
+    home.write(
+        ".claude/settings.json",
+        &serde_json::to_string_pretty(&doc).unwrap(),
+    );
+    install_bundle(home.path(), &bundle).expect("reinstall");
+
+    uninstall_bundle(home.path(), "kit").expect("uninstall");
+    let after: serde_json::Value =
+        serde_json::from_str(&home.read(".claude/settings.json")).unwrap();
+    assert!(
+        after["hooks"]["Stop"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "the user-owned hook survives: {after}"
+    );
+    assert!(
+        after["hooks"]
+            .get("SessionStart")
+            .is_none_or(|v| v.as_array().is_some_and(|a| a.is_empty())),
+        "only the proven delta is removed: {after}"
+    );
+}
+
+#[test]
+fn a_rolled_back_write_never_confers_ownership() {
+    // A write the rollback reverted leaves no proof: the journal marks
+    // it Unwritten, so a user's later file carrying the same bytes is
+    // never claimed as engine work.
+    let home = TempHome::new("reverted-mark");
+    // The second artifact cannot merge — `x` is a scalar — so the apply
+    // writes extra.txt, fails, and rolls the write back.
+    home.write("doc.json", r#"{"x": 5}"#);
+    let mut manifest = bundle("kit", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![
+        Artifact {
+            path: PathBuf::from("extra.txt"),
+            content: "engine\n".to_owned(),
+            mode: WriteMode::Create,
+        },
+        Artifact {
+            path: PathBuf::from("doc.json"),
+            content: r#"{"y": 1}"#.to_owned(),
+            mode: WriteMode::JsonMerge { at: "x".to_owned() },
+        },
+    ];
+    let _ = install_bundle(home.path(), &manifest);
+    assert!(!home.exists("extra.txt"), "rollback reverted the write");
+
+    // The pending record — if any survived — must not carry a stale
+    // Written mark; then the user's own matching file is safe.
+    home.write("extra.txt", "engine\n");
+    let report = uninstall_bundle(home.path(), "kit").unwrap_or_default();
+    assert!(
+        home.exists("extra.txt"),
+        "the user's matching file is preserved: {report:?}"
+    );
+    assert_eq!(home.read("extra.txt"), "engine\n");
+}
+
+#[test]
 fn a_baseline_drift_before_apply_reregisters_the_pending_record() {
     let home = TempHome::new("drift-reregister");
     home.write(
