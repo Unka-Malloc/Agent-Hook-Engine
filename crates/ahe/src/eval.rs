@@ -326,32 +326,25 @@ pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        // The deepest pre-existing ancestor bounds the entries this call
-        // can create — each new directory's parent must be synced before
-        // a caller relies on files inside, or a crash can lose a freshly
-        // created journal or ledger directory with its contents.
-        let mut created = Vec::new();
-        let mut ancestor = Some(dir);
-        while let Some(path) = ancestor {
-            if path.exists() {
-                break;
-            }
-            created.push(path);
-            ancestor = path.parent();
-        }
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
-        for entry in created {
-            // The empty root of a relative path is the process's own
-            // cwd — nothing to create or sync there.
-            if let Some(parent) = entry
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-            {
-                std::fs::File::open(parent)?.sync_all()?;
-            }
+        // Confirm every entry in the chain, not only the entries this
+        // call created: a directory left visible by an earlier call
+        // whose parent sync failed is indistinguishable from a
+        // long-existing one, and a crash can still lose it — with the
+        // contents a retry then relied on. Syncing each ancestor
+        // confirms the child entry inside it, so the whole path is
+        // durable before it is used. The empty tail of a relative path
+        // is the process's own cwd — the topmost component's parent.
+        for ancestor in dir.ancestors().skip(1) {
+            let ancestor = if ancestor.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                ancestor
+            };
+            std::fs::File::open(ancestor)?.sync_all()?;
         }
         let meta = std::fs::symlink_metadata(dir)?;
         if !meta.is_dir() || meta.file_type().is_symlink() {

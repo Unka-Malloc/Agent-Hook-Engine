@@ -2125,3 +2125,218 @@ fn a_resolved_pending_mark_stays_resolved_through_a_peers_install() {
     let live = home.read(".claude/settings.json");
     assert!(live.contains("a.sh"), "the peer's hook survives: {live}");
 }
+
+#[test]
+fn a_journal_scan_error_fails_the_peer_check_closed() {
+    // A pending directory that cannot be listed is not an empty journal
+    // set — treating the scan error as "no claims" would let a peer
+    // install write past evidence it could not see. The install fails
+    // closed instead.
+    let home = TempHome::new("journal-scan-error");
+    home.write(".ahe/pending", "not a directory\n");
+    let manifest = bundle(
+        "peer",
+        &["claude"],
+        vec![hook(HookEvent::SessionStart, "s.sh")],
+    );
+    let error = install_bundle(home.path(), &manifest)
+        .expect_err("an unlistable pending dir must refuse the install");
+    assert!(matches!(error, InstallError::Ledger { .. }), "{error}");
+    assert!(!home.exists(".claude/settings.json"));
+    assert!(
+        bundle_conflicts(home.path(), &manifest).is_err(),
+        "the read-only conflict preview fails closed the same way"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unreadable_journal_fails_the_peer_check_closed() {
+    // An unreadable pending journal cannot speak for its claims, but
+    // silently skipping it would let a peer write paths an unresolved
+    // mark may still own. The read error fails the install closed; a
+    // readable journal then blocks the peer on its real claim.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("journal-read-error");
+    let mut first = bundle(
+        "first",
+        &["claude"],
+        vec![hook(HookEvent::SessionStart, "s.sh")],
+    );
+    first.artifacts = vec![Artifact {
+        path: PathBuf::from("conflict.json"),
+        content: "{\"enabled\":true}".to_owned(),
+        mode: WriteMode::JsonMerge {
+            at: "hooks".to_owned(),
+        },
+    }];
+    install_bundle(home.path(), &first).expect("first install");
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(
+        home.path().join(".ahe/bundles/first.json"),
+        home.path().join(".ahe/pending/first.json"),
+    )
+    .unwrap();
+    fs::set_permissions(
+        home.path().join(".ahe/pending/first.json"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+
+    let mut second = bundle(
+        "second",
+        &["claude"],
+        vec![hook(HookEvent::SessionStart, "t.sh")],
+    );
+    second.artifacts = vec![Artifact {
+        path: PathBuf::from("other.json"),
+        content: "{}".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    let error = install_bundle(home.path(), &second)
+        .expect_err("an unreadable journal must not read as empty");
+    assert!(matches!(error, InstallError::Ledger { .. }), "{error}");
+    assert!(!home.exists("other.json"));
+
+    // Readable again, the journal's proven claim holds the path.
+    fs::set_permissions(
+        home.path().join(".ahe/pending/first.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    second.artifacts = vec![Artifact {
+        path: PathBuf::from("conflict.json"),
+        content: "{\"enabled\":false}".to_owned(),
+        mode: WriteMode::JsonMerge {
+            at: "hooks".to_owned(),
+        },
+    }];
+    let error = install_bundle(home.path(), &second).expect_err("the journal's claim must refuse");
+    assert!(matches!(error, InstallError::Conflicts(_)), "{error}");
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unreadable_parked_journal_fails_uninstall_closed() {
+    // A committed ledger beside a pending journal of the same name — an
+    // interrupted reinstall — merges the journal's evidence. A journal
+    // that cannot be read must fail closed rather than uninstall from
+    // the committed record alone and drop what the journal proves.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("journal-uninstall-closed");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+    let committed = home.read(".ahe/bundles/first.json");
+    home.write_engine(".ahe/pending/first.json", &committed);
+    fs::set_permissions(
+        home.path().join(".ahe/pending/first.json"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+
+    let error =
+        uninstall_bundle(home.path(), "first").expect_err("an unreadable journal must fail closed");
+    assert!(
+        matches!(error, UninstallError::LedgerRead { .. }),
+        "{error}"
+    );
+    // The evidence survived — the install is still described.
+    assert!(home.exists(".ahe/bundles/first.json"));
+    assert!(home.exists(".claude/settings.json"));
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unreadable_target_keeps_the_revert_mark_parked() {
+    // A transient read error must not settle a parked `reverting` mark
+    // as `Written`: while the target cannot be read the mark keeps
+    // claiming the path against overlapping writes — and nothing
+    // persists the half-answer — then the readable file resolves the
+    // revert for real and the peer's install goes through.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("reverting-unreadable");
+    let before = "{\n  \"hooks\": {\"Stop\": []}\n}\n";
+    home.write("doc.json", before);
+    let mut manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("doc.json"),
+        content: "{\"hooks\":{\"Stop\":[{\"command\":\"a.sh\"}]}}".to_owned(),
+        mode: WriteMode::JsonMerge {
+            at: "hooks".to_owned(),
+        },
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+
+    // Simulate the crash after the revert restored the baseline but
+    // before the journal settled: parked `reverting` with its target,
+    // live file already at that baseline.
+    let committed = home.path().join(".ahe/bundles/first.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(&committed, home.path().join(".ahe/pending/first.json")).unwrap();
+    {
+        let artifact = record["artifacts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|a| a["path"] == "doc.json")
+            .expect("doc.json artifact");
+        artifact["applied"] = serde_json::json!("reverting");
+        artifact["revertBaseline"] = serde_json::json!(before);
+    }
+    home.write_engine(
+        ".ahe/pending/first.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    home.write("doc.json", before);
+
+    // The peer's hook lands on a different key so only `doc.json` can
+    // conflict.
+    let mut peer = bundle(
+        "second",
+        &["claude"],
+        vec![hook(HookEvent::SessionStart, "b.sh")],
+    );
+    peer.artifacts = vec![Artifact {
+        path: PathBuf::from("doc.json"),
+        content: "{\"hooks\":{\"Stop\":[{\"command\":\"b.sh\"}]}}".to_owned(),
+        mode: WriteMode::JsonMerge {
+            at: "hooks".to_owned(),
+        },
+    }];
+
+    // While the target cannot be read the unresolved mark claims the
+    // path — the peer's overlapping write is refused.
+    fs::set_permissions(
+        home.path().join("doc.json"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    assert!(
+        install_bundle(home.path(), &peer).is_err(),
+        "an unresolved mark must block the peer's overlapping write"
+    );
+    // Nothing cemented the half-answer — the journal still says
+    // `reverting`, not a settled `written`.
+    let parked: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join(".ahe/pending/first.json")).unwrap(),
+    )
+    .unwrap();
+    let artifact = parked["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["path"] == "doc.json")
+        .expect("doc.json artifact");
+    assert_eq!(artifact["applied"], "reverting", "{parked:?}");
+
+    // Readable again, the mark resolves to its real outcome — the
+    // completed revert owns nothing, and the peer installs.
+    fs::set_permissions(
+        home.path().join("doc.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    install_bundle(home.path(), &peer).expect("a completed revert claims nothing");
+}

@@ -540,33 +540,40 @@ mod anchored {
     /// Open `name` as a directory relative to `dirfd`, never through a
     /// symlink; optionally create it owner-only first. A race-lost
     /// `mkdirat` simply re-opens — the winner's mode is kept only when it
-    /// is a real directory.
+    /// is a real directory. A create-mode open always confirms the entry
+    /// inside `dirfd` before the directory is handed out: a directory
+    /// left visible by an earlier attempt whose parent sync failed is
+    /// indistinguishable from a long-existing one, and a crash can lose
+    /// it — with everything written into it — after a caller relied on
+    /// it. The same sync covers the fresh `mkdirat` and the lost-race
+    /// re-open.
     fn open_dir_at(dirfd: RawFd, name: &CStr, create: bool) -> io::Result<fs::File> {
         use oflags::*;
         let flags = RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC;
         let fd = unsafe { openat(dirfd, name.as_ptr(), flags, 0) };
-        if fd >= 0 {
-            return from_fd(fd);
-        }
-        let error = last();
-        if !(create && error.kind() == io::ErrorKind::NotFound) {
-            return Err(error);
-        }
-        if unsafe { mkdirat(dirfd, name.as_ptr(), 0o700) } != 0 {
+        if fd < 0 {
             let error = last();
-            if error.kind() != io::ErrorKind::AlreadyExists {
+            if !(create && error.kind() == io::ErrorKind::NotFound) {
                 return Err(error);
             }
-        } else {
-            // A new directory entry is durable only once its parent is
-            // synced — otherwise a crash can lose a freshly created
-            // journal or ledger directory and everything written into it.
+            if unsafe { mkdirat(dirfd, name.as_ptr(), 0o700) } != 0 {
+                let error = last();
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            }
+            let fd = unsafe { openat(dirfd, name.as_ptr(), flags, 0) };
+            let file = from_fd(fd)?;
             if unsafe { fsync(dirfd) } != 0 {
                 return Err(last());
             }
+            return Ok(file);
         }
-        let fd = unsafe { openat(dirfd, name.as_ptr(), flags, 0) };
-        from_fd(fd)
+        let file = from_fd(fd)?;
+        if create && unsafe { fsync(dirfd) } != 0 {
+            return Err(last());
+        }
+        Ok(file)
     }
 
     /// The fd of the caller-trusted root — opened once so a rename of the
@@ -904,6 +911,16 @@ mod anchored {
             .map_err(|source| io::Error::new(source.kind(), MutatedButUnconfirmed(source)))?;
         Ok(())
     }
+
+    /// `fsync` on `relative`'s parent directory beneath `root` — the
+    /// durability boundary a landed `renameat` or `unlinkat` must cross
+    /// before a caller may drop the evidence describing it. It confirms
+    /// an entry without redoing the mutation that created it.
+    pub(super) fn sync_parent_beneath(root: &Path, relative: &Path) -> io::Result<()> {
+        let (parent, _) = split(relative)?;
+        let dir = open_beneath(root, &parent, false)?;
+        dir.sync_all()
+    }
 }
 
 /// Entry names of the directory at `relative` beneath `root`. On unix the
@@ -1011,6 +1028,24 @@ pub(crate) fn mutated_but_unconfirmed(error: &io::Error) -> bool {
 #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
 pub(crate) fn mutated_but_unconfirmed(_error: &io::Error) -> bool {
     false
+}
+
+/// `fsync` on `relative`'s parent directory under confinement — the
+/// durability boundary a landed rename or unlink must cross before the
+/// evidence describing it may be dropped. `NotFound` counts as
+/// confirmed: a parent that does not exist has no entries to lose.
+pub(crate) fn sync_parent_confined(root: &Path, relative: &Path) -> io::Result<()> {
+    #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+    {
+        match anchored::sync_parent_beneath(root, relative) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+    #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+    {
+        Err(confinement_unavailable(relative))
+    }
 }
 
 /// `fs::remove_file` under the same confinement — a component swapped for
@@ -1175,6 +1210,19 @@ fn restore_originals(
                 None
             }
         };
+        // A `Reverted` claim is durable evidence: it drops the attempt's
+        // ownership mark. It may only be recorded once the target's
+        // directory entry is itself durable — a landed rename or unlink
+        // whose parent sync failed, or a retry that found the expected
+        // bytes already in place, can still be reversed by a crash and
+        // the reverted claim must not outlive the change it describes.
+        // Until the sync succeeds the mark stays `Reverting`.
+        if status == Some(RevertStatus::Reverted) {
+            if let Err(error) = sync_parent_confined(root, relative) {
+                failures.push((relative.clone(), error.to_string()));
+                continue;
+            }
+        }
         // Notify before the next restore: each journal transition is
         // durable before the batch continues, and a listener failure
         // is reported rather than leaving a stale mark unremarked.
