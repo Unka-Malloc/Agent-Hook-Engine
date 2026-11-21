@@ -2073,3 +2073,55 @@ fn a_reverted_pending_record_does_not_block_a_peer_bundle() {
         "second committed its ledger"
     );
 }
+
+#[test]
+fn a_resolved_pending_mark_stays_resolved_through_a_peers_install() {
+    // A crash left bundle "first" with a parked `reverting` mark whose
+    // restore already completed — the file is back at the revert's own
+    // baseline. A peer's install resolves that mark *durably* before it
+    // writes: otherwise the peer's bytes re-creating the recorded write
+    // would let a later uninstall of "first" resolve the stale mark as
+    // `Written` and strip the peer's entries.
+    let home = TempHome::new("persisted-resolution");
+    let before = "{\n  \"hooks\": {\"Stop\": []}\n}\n";
+    home.write(".claude/settings.json", before);
+    let first = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &first).expect("install first");
+
+    // Simulate the crash after the revert restored the baseline: the
+    // pending journal holds `reverting` with the attempt's own target.
+    let committed = home.path().join(".ahe/bundles/first.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(&committed, home.path().join(".ahe/pending/first.json")).unwrap();
+    record["artifacts"][0]["applied"] = serde_json::json!("reverting");
+    record["artifacts"][0]["revertBaseline"] = serde_json::json!(before);
+    home.write_engine(
+        ".ahe/pending/first.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    home.write(".claude/settings.json", before);
+
+    // The peer installs the identical hook — its write reproduces the
+    // bytes the first bundle's `written` recorded.
+    let second = bundle("second", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &second).expect("peer installs over a journal that resolved empty");
+
+    // The parked journal was rewritten durably to its resolved mark —
+    // a stale `reverting` cannot resurrect once the peer has written.
+    let parked: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join(".ahe/pending/first.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parked["artifacts"][0]["applied"], "unwritten", "{parked:?}");
+
+    // Uninstalling the first bundle must not reclaim the peer's hook.
+    let report = uninstall_bundle(home.path(), "first").expect("uninstall first");
+    assert!(
+        report.restored.is_empty() && report.removed.is_empty(),
+        "{report:?}"
+    );
+    let live = home.read(".claude/settings.json");
+    assert!(live.contains("a.sh"), "the peer's hook survives: {live}");
+}

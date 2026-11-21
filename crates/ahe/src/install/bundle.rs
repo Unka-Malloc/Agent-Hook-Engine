@@ -21,8 +21,8 @@
 //!   uninstall is a no-op.
 
 use super::apply::{
-    apply_plan_prepared, list_confined, parse_document, prepare_targets, read_confined,
-    read_stat_confined, remove_confined, remove_dir_confined, render_document,
+    apply_plan_prepared, list_confined, mutated_but_unconfirmed, parse_document, prepare_targets,
+    read_confined, read_stat_confined, remove_confined, remove_dir_confined, render_document,
     with_trailing_newline, write_confined, Applied, PreparedTarget, WriteStage,
 };
 use super::{
@@ -779,16 +779,38 @@ fn load_ledgers(root: &Path) -> Vec<Ledger> {
 /// a committed ledger's do: the files it proves ownership of stay
 /// spoken for until resume or uninstall settles them.
 fn load_pending_records(root: &Path) -> Vec<Ledger> {
-    let mut records = load_records(root, PENDING_DIR);
-    // Conflict checks and retries see the same resolved view uninstall
-    // does — a parked mid-attempt mark never blocks on its raw state.
-    for ledger in &mut records {
-        reconcile_intents(root, ledger);
+    load_records(root, PENDING_DIR)
+}
+
+/// The resolved pending view [`load_pending_records`] computes, with
+/// every settled mark persisted back to its journal before returning.
+/// Callers holding the install lock use this so a completed revert's
+/// dropped claim is durable before a peer bundle may write the path:
+/// otherwise the peer recreating the recorded bytes would let a later
+/// uninstall re-resolve the stale `Reverting` mark as `Written` and
+/// strip entries the peer just wrote.
+fn load_pending_records_persisting(root: &Path) -> io::Result<Vec<Ledger>> {
+    let mut records = Vec::new();
+    for (ledger, changed) in load_records_resolved(root, PENDING_DIR) {
+        if changed {
+            write_confined(root, &pending_relative(&ledger.name), &ledger_text(&ledger))?;
+        }
+        records.push(ledger);
     }
-    records
+    Ok(records)
 }
 
 fn load_records(root: &Path, dir: &str) -> Vec<Ledger> {
+    load_records_resolved(root, dir)
+        .into_iter()
+        .map(|(ledger, _)| ledger)
+        .collect()
+}
+
+/// Like [`load_records`] but each record reports whether reconcile
+/// settled a parked mid-attempt mark — the persisting loader writes
+/// only the journals whose resolution moved the record forward.
+fn load_records_resolved(root: &Path, dir: &str) -> Vec<(Ledger, bool)> {
     let Ok(names) = list_confined(root, Path::new(dir)) else {
         return Vec::new();
     };
@@ -802,8 +824,8 @@ fn load_records(root: &Path, dir: &str) -> Vec<Ledger> {
             };
             let name = relative.file_stem()?.to_str()?.to_owned();
             parse_ledger(&text, &name).ok().map(|mut ledger| {
-                reconcile_intents(root, &mut ledger);
-                ledger
+                let changed = reconcile_intents(root, &mut ledger);
+                (ledger, changed)
             })
         })
         .collect()
@@ -812,9 +834,11 @@ fn load_records(root: &Path, dir: &str) -> Vec<Ledger> {
 /// file still carries the recorded pre-write baseline proves the write
 /// never ran (`Unwritten`); anything else keeps the conservative
 /// `Written` so restore paths still try to undo the change.
-fn reconcile_intents(root: &Path, ledger: &mut Ledger) {
+fn reconcile_intents(root: &Path, ledger: &mut Ledger) -> bool {
+    let mut changed = false;
     for artifact in &mut ledger.artifacts {
         if artifact.applied == Some(AppliedOwnership::Reverting) {
+            changed = true;
             // A parked revert intent resolves like the restore it was
             // about to run. Bytes still matching the recorded write
             // prove the revert never ran; bytes at the baseline *this*
@@ -852,6 +876,7 @@ fn reconcile_intents(root: &Path, ledger: &mut Ledger) {
         if artifact.applied != Some(AppliedOwnership::Intent) {
             continue;
         }
+        changed = true;
         let live = read_confined(root, Path::new(&artifact.path));
         // Live bytes still at the recorded baseline prove the write
         // never ran — even a degenerate intent whose recorded bytes
@@ -892,6 +917,7 @@ fn reconcile_intents(root: &Path, ledger: &mut Ledger) {
             Ok(_) => AppliedOwnership::Written,
         });
     }
+    changed
 }
 
 /// Drop a reverted write's claim while keeping the evidence the attempt
@@ -1202,7 +1228,15 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
     let mut parked_here = false;
     loop {
         let ledgers = load_ledgers(root);
-        let pending_records = load_pending_records(root);
+        // Under the install lock the resolution is persisted: a pending
+        // mark reconciled `Unwritten` cannot resurrect later as
+        // `Written` when a peer's install re-creates the recorded bytes.
+        let pending_records =
+            load_pending_records_persisting(root).map_err(|source| InstallError::Ledger {
+                path: root.join(PENDING_DIR),
+                source,
+                unrestored: Vec::new(),
+            })?;
         let states = prepare_targets(root, &plan);
         let conflicts = conflicts_for(root, bundle, &plan, &ledgers, &pending_records, &states);
 
@@ -1494,6 +1528,21 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                         write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&settled))
                     })
                 {
+                    // A rename that landed but could not confirm its
+                    // directory entry already replaced the ledger on
+                    // disk — the commit stands; restoring would leave
+                    // files contradicting the record that describes them.
+                    if mutated_but_unconfirmed(&source) {
+                        let _ = remove_confined(root, &pending_relative(&bundle.name));
+                        release_install_lock(root, install_lock);
+                        return Ok(InstallReport {
+                            name: bundle.name.clone(),
+                            reinstalled: true,
+                            apply,
+                            plan,
+                            ledger: ledger_file,
+                        });
+                    }
                     // The committed record stays the old one — restore
                     // only what this attempt wrote, to the bytes each
                     // target held immediately before the apply, so the
@@ -1527,6 +1576,22 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         if let Err(source) = crate::eval::private_dir(&root.join(LEDGER_DIR)).and_then(|()| {
             write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&settled))
         }) {
+            // A rename that landed but could not confirm its directory
+            // entry already replaced the ledger on disk — the commit
+            // stands; restoring would leave files contradicting the
+            // record that describes them.
+            if mutated_but_unconfirmed(&source) {
+                let _ = remove_confined(root, &pending_relative(&bundle.name));
+                let _ = remove_dir_confined(root, Path::new(PENDING_DIR));
+                release_install_lock(root, install_lock);
+                return Ok(InstallReport {
+                    name: bundle.name.clone(),
+                    reinstalled: false,
+                    apply,
+                    plan,
+                    ledger: ledger_file,
+                });
+            }
             // The plan applied but cannot be uninstalled — restore only
             // what this attempt wrote, to the bytes each target held
             // immediately before the apply. A file the apply left
@@ -1959,6 +2024,19 @@ enum Outcome {
     Conflict,
 }
 
+/// The outcome a restore mutation reached. A post-mutation durability
+/// failure — the rename replaced the bytes, or the unlink removed the
+/// entry, and only the directory entry went unconfirmed — counts as the
+/// outcome it aimed at: the change is already on disk and reporting it
+/// as unrestored would misdescribe the tree.
+fn restore_outcome(result: io::Result<()>, outcome: Outcome) -> Result<Outcome, String> {
+    match result {
+        Ok(()) => Ok(outcome),
+        Err(error) if mutated_but_unconfirmed(&error) => Ok(outcome),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn restore_artifact(
     root: &Path,
     relative: &Path,
@@ -1982,12 +2060,11 @@ fn restore_artifact(
                 // may be an independent matching write.
                 (Some(current), _) if current == applied => match artifact.applied {
                     Some(AppliedOwnership::Written) => match artifact.original.as_deref() {
-                        Some(original) => write_confined(root, relative, original)
-                            .map(|()| Outcome::Restored)
-                            .map_err(|error| error.to_string()),
-                        None => remove_confined(root, relative)
-                            .map(|()| Outcome::Removed)
-                            .map_err(|error| error.to_string()),
+                        Some(original) => restore_outcome(
+                            write_confined(root, relative, original),
+                            Outcome::Restored,
+                        ),
+                        None => restore_outcome(remove_confined(root, relative), Outcome::Removed),
                     },
                     _ => Ok(Outcome::Conflict),
                 },
@@ -2050,26 +2127,26 @@ fn restore_artifact(
                 (Some(original_text), Some(original_value)) if restored == *original_value => {
                     // Nothing foreign drifted — restore the host bytes
                     // exactly, comments and layout included.
-                    write_confined(root, relative, original_text)
-                        .map(|()| Outcome::Restored)
-                        .map_err(|error| error.to_string())
+                    restore_outcome(
+                        write_confined(root, relative, original_text),
+                        Outcome::Restored,
+                    )
                 }
                 _ => {
                     if artifact.original.is_none() && restored == Value::Object(Map::new()) {
                         // The bundle created this document and nothing
                         // foreign remains.
-                        return remove_confined(root, relative)
-                            .map(|()| Outcome::Removed)
-                            .map_err(|error| error.to_string());
+                        return restore_outcome(remove_confined(root, relative), Outcome::Removed);
                     }
                     // Foreign edits drifted — remove only the recorded
                     // contributions from the *current* document's own
                     // layout so comments and unrelated edits survive.
                     let rendered = render_document(&current_text, &current_value, &restored)
                         .map_err(|message| format!("cannot preserve document layout: {message}"))?;
-                    write_confined(root, relative, &rendered)
-                        .map(|()| Outcome::Rewritten)
-                        .map_err(|error| error.to_string())
+                    restore_outcome(
+                        write_confined(root, relative, &rendered),
+                        Outcome::Rewritten,
+                    )
                 }
             }
         }

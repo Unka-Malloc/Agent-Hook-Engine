@@ -326,10 +326,33 @@ pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        // The deepest pre-existing ancestor bounds the entries this call
+        // can create — each new directory's parent must be synced before
+        // a caller relies on files inside, or a crash can lose a freshly
+        // created journal or ledger directory with its contents.
+        let mut created = Vec::new();
+        let mut ancestor = Some(dir);
+        while let Some(path) = ancestor {
+            if path.exists() {
+                break;
+            }
+            created.push(path);
+            ancestor = path.parent();
+        }
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
+        for entry in created {
+            // The empty root of a relative path is the process's own
+            // cwd — nothing to create or sync there.
+            if let Some(parent) = entry
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+        }
         let meta = std::fs::symlink_metadata(dir)?;
         if !meta.is_dir() || meta.file_type().is_symlink() {
             return Err(std::io::Error::new(

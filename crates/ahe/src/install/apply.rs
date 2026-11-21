@@ -326,6 +326,12 @@ pub(crate) fn apply_plan_prepared(
             ));
         }
         if let Err(source) = write_confined(root, &artifact.path, &desired) {
+            // A rename that landed but could not confirm its directory
+            // entry is a visible mutation: the artifact joins the
+            // rollback set so the restore covers the file it changed.
+            if mutated_but_unconfirmed(&source) {
+                applied.push(record);
+            }
             return Err(rollback(
                 root,
                 ApplyError::Write {
@@ -465,6 +471,28 @@ mod anchored {
             new: *const std::ffi::c_char,
         ) -> i32;
         fn unlinkat(dirfd: RawFd, path: *const std::ffi::c_char, flags: i32) -> i32;
+        fn fsync(fd: RawFd) -> i32;
+    }
+
+    /// The mutation an operation aimed at already landed — the rename
+    /// replaced the target, or the unlink removed the entry — and only
+    /// the parent directory's durability went unconfirmed. Wrapped
+    /// inside `io::Error` so callers can tell a refused write apart from
+    /// one whose bytes are already visible: rolling back over the
+    /// latter would destroy content that "failed" only to sync.
+    #[derive(Debug)]
+    pub(super) struct MutatedButUnconfirmed(io::Error);
+
+    impl std::fmt::Display for MutatedButUnconfirmed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0)
+        }
+    }
+
+    impl std::error::Error for MutatedButUnconfirmed {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
     }
 
     /// Process-relative `openat` base — identical on both targets.
@@ -528,6 +556,13 @@ mod anchored {
             let error = last();
             if error.kind() != io::ErrorKind::AlreadyExists {
                 return Err(error);
+            }
+        } else {
+            // A new directory entry is durable only once its parent is
+            // synced — otherwise a crash can lose a freshly created
+            // journal or ledger directory and everything written into it.
+            if unsafe { fsync(dirfd) } != 0 {
+                return Err(last());
             }
         }
         let fd = unsafe { openat(dirfd, name.as_ptr(), flags, 0) };
@@ -808,7 +843,13 @@ mod anchored {
                         if renamed != 0 {
                             return Err(last());
                         }
-                        dir.sync_all()?;
+                        // The rename landed — the new bytes are visible
+                        // whether or not the entry proves durable, so a
+                        // sync failure is reported as a landed mutation,
+                        // never as a write that did not happen.
+                        dir.sync_all().map_err(|source| {
+                            io::Error::new(source.kind(), MutatedButUnconfirmed(source))
+                        })?;
                         Ok(())
                     })();
                     if outcome.is_err() {
@@ -837,8 +878,11 @@ mod anchored {
             return Err(last());
         }
         // The unlink must be durable before a caller records that the
-        // removal happened — the directory entry syncs with it.
-        dir.sync_all()?;
+        // removal happened — the directory entry syncs with it. The
+        // entry is already gone either way, so a sync failure reports a
+        // landed mutation, not a failed removal.
+        dir.sync_all()
+            .map_err(|source| io::Error::new(source.kind(), MutatedButUnconfirmed(source)))?;
         Ok(())
     }
 
@@ -856,7 +900,8 @@ mod anchored {
         if unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), AT_REMOVEDIR) } != 0 {
             return Err(last());
         }
-        dir.sync_all()?;
+        dir.sync_all()
+            .map_err(|source| io::Error::new(source.kind(), MutatedButUnconfirmed(source)))?;
         Ok(())
     }
 }
@@ -947,6 +992,25 @@ pub(crate) fn write_confined(root: &Path, relative: &Path, content: &str) -> io:
     {
         Err(confinement_unavailable(relative))
     }
+}
+
+/// Whether a confined mutation failed *after* it became visible — the
+/// rename replaced the target or the unlink removed the entry — and only
+/// the parent directory's durability is unconfirmed. Callers must not
+/// treat it as a refused operation: the new bytes, or the removal, are
+/// already on disk and a rollback over them would destroy real content.
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn mutated_but_unconfirmed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<anchored::MutatedButUnconfirmed>())
+}
+
+/// On platforms without anchored operations the confined calls refuse
+/// before mutating — the distinction cannot arise.
+#[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+pub(crate) fn mutated_but_unconfirmed(_error: &io::Error) -> bool {
+    false
 }
 
 /// `fs::remove_file` under the same confinement — a component swapped for
@@ -1085,6 +1149,11 @@ fn restore_originals(
                 };
                 match reverted {
                     Ok(()) => Some(RevertStatus::Reverted),
+                    // The mutation landed — the baseline bytes replaced
+                    // the target or the entry is gone; only the parent
+                    // directory's durability went unconfirmed, so the
+                    // revert itself is done.
+                    Err(error) if mutated_but_unconfirmed(&error) => Some(RevertStatus::Reverted),
                     Err(error) => {
                         failures.push((relative.clone(), error.to_string()));
                         None
