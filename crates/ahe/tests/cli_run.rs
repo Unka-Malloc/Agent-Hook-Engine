@@ -157,11 +157,16 @@ fn timeout_budget_bounds_the_stdout_drain_of_an_exited_child() {
     let program = dir.join("program.json");
     std::fs::write(
         &program,
-        r#"{"name":"t","handlers":[{"on":"stop","steps":[{"op":"run","argv":["/bin/sh","-c","sleep 2 & exit 0"],"timeout_ms":60000}]}]}"#,
+        r#"{"name":"t","handlers":[{"on":"stop","steps":[{"op":"run","argv":["/bin/sh","-c","sleep 30 & exit 0"],"timeout_ms":60000}]}]}"#,
     )
     .unwrap();
     let state_dir = dir.join("state");
     let started = Instant::now();
+    // The budget needs headroom over process setup — spawn latency eats
+    // into the same countdown, and a budget sized to the drain alone
+    // can expire inside the event fold before the drain even begins.
+    // The descendant holds the pipe thirty seconds: a drain that is not
+    // bounded by the budget fails this test by orders of magnitude.
     let (code, stdout, stderr) = ahe(
         &[
             "run",
@@ -174,7 +179,7 @@ fn timeout_budget_bounds_the_stdout_drain_of_an_exited_child() {
             "--state-dir",
             state_dir.to_str().unwrap(),
             "--timeout-ms",
-            "100",
+            "900",
         ],
         r#"{"session_id":"drain"}"#,
     );
@@ -182,7 +187,7 @@ fn timeout_budget_bounds_the_stdout_drain_of_an_exited_child() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "{}", "timeout must fail open");
     assert!(
-        elapsed < std::time::Duration::from_millis(1_500),
+        elapsed < std::time::Duration::from_millis(4_000),
         "stdout drain outlived the budget: {elapsed:?}"
     );
     assert!(
