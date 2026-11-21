@@ -276,17 +276,37 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
         },
         _ => {
             let mut o = Map::new();
+            // PermissionRequest reads its own channel —
+            // `hookSpecificOutput.decision.behavior` {allow, deny}; the
+            // event ignores both the top-level `decision` member and the
+            // `permissionDecision` slot other permission-shaped events
+            // consult. A ruling the event cannot spell refuses rather
+            // than emitting an unread verdict.
+            let mut behavior: Option<&'static str> = None;
             match rsp.decision {
                 Decision::Block => {
-                    o.insert("decision".into(), "block".into());
+                    if ev == HookEvent::PermissionRequest {
+                        behavior = Some("deny");
+                    } else {
+                        o.insert("decision".into(), "block".into());
+                    }
                     if !rsp.reasons.is_empty() {
                         o.insert("reason".into(), rsp.reasons.join("\n").into());
                     }
                 }
                 Decision::Approve => {
-                    o.insert("decision".into(), "approve".into());
+                    if ev == HookEvent::PermissionRequest {
+                        behavior = Some("allow");
+                    } else {
+                        o.insert("decision".into(), "approve".into());
+                    }
                 }
                 Decision::Defer => {
+                    if ev == HookEvent::PermissionRequest {
+                        return Err(vec![format!(
+                            "{harness} PermissionRequest answers allow/deny only — refusing to emit defer"
+                        )]);
+                    }
                     o.insert("decision".into(), "defer".into());
                     if !rsp.reasons.is_empty() {
                         o.insert("reason".into(), rsp.reasons.join("\n").into());
@@ -304,12 +324,13 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                 // user" apart from "hand off to an external validator" and
                 // take over the escalation itself.
                 Decision::Forward => {
+                    // PermissionRequest has no external-review channel —
+                    // the pending question itself is the host's ask, and
+                    // abstaining collapses to asking the user, not the
+                    // declared validator.
                     if !matches!(
                         ev,
-                        HookEvent::PreToolUse
-                            | HookEvent::PermissionRequest
-                            | HookEvent::PreShellExec
-                            | HookEvent::PreMcpExec
+                        HookEvent::PreToolUse | HookEvent::PreShellExec | HookEvent::PreMcpExec
                     ) {
                         return Err(vec![format!(
                             "forward has no native review channel on {harness} {ev:?} — refusing to emit"
@@ -343,6 +364,16 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
             // pass-through — hosts expect it populated unconditionally.
             let mut hso = Map::new();
             hso.insert("hookEventName".into(), caps.event_name(ev).into());
+            if let Some(behavior) = behavior {
+                // PermissionRequest's native verdict object — `behavior`
+                // the host acts on, `message` the documented reason slot.
+                let mut decision = Map::new();
+                decision.insert("behavior".into(), behavior.into());
+                if !rsp.reasons.is_empty() {
+                    decision.insert("message".into(), rsp.reasons.join("\n").into());
+                }
+                hso.insert("decision".into(), Value::Object(decision));
+            }
             if let Some(reason) = &forward_review {
                 // The native review verdict plus every validator the
                 // response escalated to — structured, so a caller that
@@ -611,7 +642,10 @@ mod tests {
                 context: None,
             });
         });
-        let out = emit("claude", HookEvent::PermissionRequest, &r).unwrap();
+        // PreToolUse is the permissionDecision surface — PermissionRequest
+        // reads `hso.decision.behavior` and has no review channel, so a
+        // forward there refuses (covered by the refusal test below).
+        let out = emit("claude", HookEvent::PreToolUse, &r).unwrap();
         assert_eq!(out["decision"], "ask");
         let reason = out["reason"].as_str().unwrap();
         assert!(reason.contains("needs review"));
@@ -640,6 +674,9 @@ mod tests {
                 ("devin", HookEvent::PreToolUse),
                 ("cursor", HookEvent::PreToolUse),
                 ("antigravity", HookEvent::PreToolUse),
+                // The native verdict channel is allow/deny only — no
+                // defer, no external review handoff.
+                ("claude", HookEvent::PermissionRequest),
                 ("dsh", HookEvent::PreToolUse),
             ] {
                 assert!(

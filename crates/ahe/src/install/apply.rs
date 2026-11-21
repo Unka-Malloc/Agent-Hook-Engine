@@ -30,11 +30,12 @@ pub struct ApplyReport {
     pub changed: Vec<PathBuf>,
     pub unchanged: Vec<PathBuf>,
     /// The rollback baseline for this call's writes: each changed
-    /// artifact's scope-relative target and the bytes the file held
-    /// immediately before this apply wrote it. A later transaction stage
-    /// that fails (the ledger commit) restores exactly these — never a
-    /// file the attempt left untouched.
-    pub(crate) originals: Vec<(PathBuf, Option<String>)>,
+    /// artifact's scope-relative target, the bytes the file held
+    /// immediately before this apply wrote it, and the bytes the apply
+    /// wrote. A later transaction stage that fails (the ledger commit)
+    /// restores a target only while it still holds the recorded write —
+    /// a file that moved on belongs to a newer writer and is left alone.
+    pub(crate) originals: Vec<(PathBuf, Option<String>, String)>,
 }
 
 /// Why an installation plan could not be applied.
@@ -136,6 +137,9 @@ impl std::error::Error for ApplyError {
 struct Applied {
     relative: PathBuf,
     original: Option<String>,
+    /// The bytes this attempt wrote — a restore may only replace a file
+    /// that still holds exactly them.
+    written: String,
 }
 
 /// The pre-captured state of one artifact's target — the bytes plus the
@@ -281,12 +285,13 @@ pub(crate) fn apply_plan_prepared(
         applied.push(Applied {
             relative: artifact.path.clone(),
             original: existing,
+            written: desired,
         });
         report.changed.push(path);
     }
     report.originals = applied
         .into_iter()
-        .map(|a| (a.relative, a.original))
+        .map(|a| (a.relative, a.original, a.written))
         .collect();
     Ok(report)
 }
@@ -910,9 +915,9 @@ pub(crate) fn with_trailing_newline(content: &str) -> String {
 }
 
 fn rollback(root: &Path, failure: ApplyError, applied: &[Applied]) -> ApplyError {
-    let originals: Vec<(PathBuf, Option<String>)> = applied
+    let originals: Vec<(PathBuf, Option<String>, String)> = applied
         .iter()
-        .map(|a| (a.relative.clone(), a.original.clone()))
+        .map(|a| (a.relative.clone(), a.original.clone(), a.written.clone()))
         .collect();
     let failures = restore_originals(root, &originals);
     if failures.is_empty() {
@@ -927,23 +932,37 @@ fn rollback(root: &Path, failure: ApplyError, applied: &[Applied]) -> ApplyError
 
 /// Restore the files one apply attempt wrote, newest first — each to the
 /// bytes it held immediately before the write, or removed when it did
-/// not exist. Only entries the attempt recorded are touched: a file the
-/// plan left unchanged keeps whatever ownership it has, and a missing
-/// restore baseline reports `unrestored` rather than guessing.
+/// not exist. A target is reverted only while it still holds the bytes
+/// the attempt wrote: a file that changed since belongs to a newer
+/// writer and is left alone. Only entries the attempt recorded are
+/// touched, and a missing restore baseline reports `unrestored` rather
+/// than guessing.
 pub(crate) fn restore_applied(root: &Path, report: &ApplyReport) -> Vec<String> {
     restore_originals(root, &report.originals)
 }
 
-fn restore_originals(root: &Path, originals: &[(PathBuf, Option<String>)]) -> Vec<String> {
+fn restore_originals(root: &Path, originals: &[(PathBuf, Option<String>, String)]) -> Vec<String> {
     let mut failures = Vec::new();
-    for (relative, original) in originals.iter().rev() {
-        let outcome = match original.as_deref() {
-            Some(text) => write_confined(root, relative, text),
-            None => match remove_confined(root, relative) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            },
+    for (relative, original, written) in originals.iter().rev() {
+        // Restore only a file still holding exactly this attempt's
+        // bytes: a target that changed since belongs to a newer writer —
+        // reverting it would roll back work the attempt never saw, and a
+        // `None` baseline deleting it would destroy the new content.
+        let outcome = match read_confined(root, relative) {
+            Ok(current) if current.as_deref() == Some(written.as_str()) => {
+                match original.as_deref() {
+                    Some(text) => write_confined(root, relative, text),
+                    None => match remove_confined(root, relative) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(error),
+                    },
+                }
+            }
+            // Moved on or already gone — nothing this attempt owns
+            // remains to restore.
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
         };
         if let Err(error) = outcome {
             failures.push(format!("{}: {error}", relative.display()));

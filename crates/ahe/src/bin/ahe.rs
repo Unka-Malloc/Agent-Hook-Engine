@@ -51,7 +51,9 @@ use ahe::verdict::Verdict;
 use ahe::HookEvent;
 use serde_json::{Map, Value};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(unix))]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: ahe run --program P --harness H --event E --state-dir D \
@@ -147,7 +149,9 @@ fn parse_verdict(args: &[String]) -> Result<Option<String>, String> {
 
 /// The verdict can carry payload fields a local user should not read, so
 /// the tempfile is exclusively created owner-only and a restrictive
-/// destination keeps its mode across the rename.
+/// destination keeps its mode across the rename. Non-unix fallback —
+/// the unix path stages through the validated directory handle instead.
+#[cfg(not(unix))]
 fn private_temp(path: &Path, text: &str) -> std::io::Result<PathBuf> {
     for n in 0..64u32 {
         let mut name = path.as_os_str().to_os_string();
@@ -199,51 +203,253 @@ fn private_temp(path: &Path, text: &str) -> std::io::Result<PathBuf> {
 
 /// The staged verdict's directory entry must not be controllable by
 /// another local user: the parent is either a sticky shared directory
-/// like `/tmp` (only the entry owner can remove or rename it) or a
-/// caller-owned directory no group or other can write. A caller-owned
-/// directory other users can still write is refused — the verdict file
-/// is owner-only, but the directory entry around the atomic rename is
-/// the custody boundary.
+/// like `/tmp` (only the entry owner can remove or rename it) *owned by
+/// a trusted principal* — the bit protects the entry from other users,
+/// never from the directory's own owner — or a caller-owned directory no
+/// group or other can write. Validation runs on the directory's open
+/// handle, and the temp create and the rename below are issued relative
+/// to that same fd: the parent path is never re-resolved after the
+/// check, so a swapped directory cannot redirect either operation.
+#[cfg(unix)]
+fn staging_dir(path: &Path) -> std::io::Result<(std::fs::File, std::ffi::OsString)> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    let dir_path = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("verdict path {} has no file name", path.display()),
+            )
+        })?
+        .to_os_string();
+    // Opening follows links on purpose: macOS resolves `/var` through
+    // `/private/var`, and a deliberately symlinked parent is the
+    // caller's choice — what matters is the resolved directory's
+    // ownership, and the fd pins that directory for everything below.
+    let dir = std::fs::File::open(dir_path)?;
+    // `File::metadata` is fstat — custody is proven on the very handle
+    // the create and rename are issued against.
+    let meta = dir.metadata()?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("verdict parent {} is not a directory", dir_path.display()),
+        ));
+    }
+    let mode = meta.permissions().mode();
+    let sticky = mode & 0o1000 != 0;
+    // SAFETY: geteuid has no failure mode.
+    let me = unsafe { geteuid() };
+    // The staged entry stays the caller's to replace only when every
+    // untrusted principal is locked out of the directory entry: a
+    // sticky dir owned by self or root (other users cannot rename our
+    // entries; the owner is trusted), or a caller-owned dir no
+    // group/other can write. A sticky dir owned by an untrusted user
+    // fails — its owner can still remove or rename the staged entry.
+    let custodial = (sticky && (meta.uid() == me || meta.uid() == 0))
+        || (!sticky && meta.uid() == me && mode & 0o022 == 0);
+    if !custodial {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "verdict staging directory {} is neither a trusted sticky shared directory nor a caller-owned private directory",
+                dir_path.display()
+            ),
+        ));
+    }
+    Ok((dir, name))
+}
+
+#[cfg(unix)]
+mod staged {
+    //! Verdict staging relative to the validated directory handle —
+    //! `openat`/`renameat`/`unlinkat` under the checked fd, so neither
+    //! the create nor the rename re-resolves the parent path.
+
+    use std::ffi::{CStr, CString, OsStr, OsString};
+    use std::fs;
+    use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    extern "C" {
+        // `openat` is C-variadic (the mode lives behind `...`).
+        fn openat(dirfd: i32, path: *const std::ffi::c_char, flags: i32, ...) -> i32;
+        fn renameat(
+            olddirfd: i32,
+            old: *const std::ffi::c_char,
+            newdirfd: i32,
+            new: *const std::ffi::c_char,
+        ) -> i32;
+        fn unlinkat(dirfd: i32, path: *const std::ffi::c_char, flags: i32) -> i32;
+    }
+
+    #[cfg(target_os = "macos")]
+    mod oflags {
+        pub const RDONLY: i32 = 0x0000;
+        pub const WRONLY: i32 = 0x0001;
+        pub const CREAT: i32 = 0x0200;
+        pub const EXCL: i32 = 0x0800;
+        pub const NOFOLLOW: i32 = 0x0100;
+        pub const CLOEXEC: i32 = 0x0100_0000;
+    }
+
+    #[cfg(target_os = "linux")]
+    mod oflags {
+        pub const RDONLY: i32 = 0;
+        pub const WRONLY: i32 = 0o1;
+        pub const CREAT: i32 = 0o100;
+        pub const EXCL: i32 = 0o200;
+        pub const NOFOLLOW: i32 = 0o400000;
+        pub const CLOEXEC: i32 = 0o2000000;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    mod oflags {
+        pub const RDONLY: i32 = 0;
+        pub const WRONLY: i32 = 1;
+        pub const CREAT: i32 = 0x0200;
+        pub const EXCL: i32 = 0x0800;
+        pub const NOFOLLOW: i32 = 0x0100;
+        pub const CLOEXEC: i32 = 0x0100_0000;
+    }
+
+    pub fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path component contains NUL"))
+    }
+
+    /// The destination's existing mode, read through the same dirfd —
+    /// a restrictive file keeps it across the rename. Missing or
+    /// unreadable targets stage at the default owner-only mode.
+    fn dest_mode(dir: &fs::File, name: &OsStr) -> u32 {
+        let Ok(name) = c_name(name) else {
+            return 0o600;
+        };
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                oflags::RDONLY | oflags::NOFOLLOW | oflags::CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return 0o600;
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        use std::os::unix::fs::PermissionsExt;
+        file.metadata()
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o600)
+    }
+
+    /// Exclusively create `<name>.ahe-tmp.<pid>.<n>` inside the validated
+    /// directory — owner-only from creation, never through a symlink —
+    /// write the verdict and return the staged name.
+    pub fn create(dir: &fs::File, name: &OsStr, text: &str) -> io::Result<OsString> {
+        use std::os::unix::fs::PermissionsExt;
+        // Owner-only by default; retain an even more restrictive mode
+        // the destination already has.
+        let mode = dest_mode(dir, name).min(0o600);
+        for n in 0..64u32 {
+            let tmp = format!(
+                "{}.ahe-tmp.{}.{}",
+                name.to_string_lossy(),
+                std::process::id(),
+                n
+            );
+            let c = c_name(OsStr::new(&tmp))?;
+            let fd = unsafe {
+                openat(
+                    dir.as_raw_fd(),
+                    c.as_ptr(),
+                    oflags::WRONLY
+                        | oflags::CREAT
+                        | oflags::EXCL
+                        | oflags::NOFOLLOW
+                        | oflags::CLOEXEC,
+                    mode,
+                )
+            };
+            if fd < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(error);
+            }
+            let mut file = unsafe { fs::File::from_raw_fd(fd) };
+            // The restriction is part of the write — a verdict the
+            // engine could not make private is never left staged.
+            if let Err(e) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+                let _ = remove(dir, OsStr::new(&tmp));
+                return Err(e);
+            }
+            if let Err(e) = file.write_all(text.as_bytes()) {
+                let _ = remove(dir, OsStr::new(&tmp));
+                return Err(e);
+            }
+            return Ok(OsString::from(tmp));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free verdict temp name",
+        ))
+    }
+
+    /// Atomically publish the staged temp over the destination — both
+    /// names resolved relative to the validated directory handle.
+    pub fn rename(dir: &fs::File, tmp: &CStr, name: &CStr) -> io::Result<()> {
+        let rc = unsafe {
+            renameat(
+                dir.as_raw_fd(),
+                tmp.as_ptr(),
+                dir.as_raw_fd(),
+                name.as_ptr(),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Drop a staged temp on the error path — same directory handle.
+    pub fn remove(dir: &fs::File, name: &OsStr) -> io::Result<()> {
+        let name = c_name(name)?;
+        let rc = unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+/// The staged verdict's directory entry must not be controllable by
+/// another local user — the non-unix fallback checks the resolved
+/// parent's ownership; platforms without anchored descriptors cannot
+/// pin the validated directory for the rename.
+#[cfg(not(unix))]
 fn private_staging_dir(path: &Path) -> std::io::Result<()> {
     let dir = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    // `metadata` follows links on purpose: macOS resolves `/var` through
-    // `/private/var`, and a deliberately symlinked parent is the caller's
-    // choice — what matters is the resolved directory's ownership.
     let meta = std::fs::metadata(dir)?;
     if !meta.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotADirectory,
             format!("verdict parent {} is not a directory", dir.display()),
         ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        extern "C" {
-            fn geteuid() -> u32;
-        }
-        let mode = meta.permissions().mode();
-        let sticky = mode & 0o1000 != 0;
-        // The staged entry stays the caller's to replace only when every
-        // other local user is locked out of the directory entry: a sticky
-        // shared dir like /tmp (only the entry owner renames), or a
-        // caller-owned dir no group/other can write. Ownership alone is
-        // not custody — a caller-owned 0775/0777 dir without the bit is
-        // still replaceable by every other user it grants write to.
-        // SAFETY: geteuid has no failure mode.
-        let custodial = sticky || (meta.uid() == unsafe { geteuid() } && mode & 0o022 == 0);
-        if !custodial {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "verdict staging directory {} is neither a sticky shared directory nor a caller-owned private directory",
-                    dir.display()
-                ),
-            ));
-        }
     }
     Ok(())
 }
@@ -252,13 +458,28 @@ fn private_staging_dir(path: &Path) -> std::io::Result<()> {
 fn write_verdict(path: &str, verdict: &Verdict) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(verdict).map_err(std::io::Error::other)?;
     let path = Path::new(path);
-    private_staging_dir(path)?;
-    let tmp = private_temp(path, &text)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    #[cfg(unix)]
+    {
+        let (dir, name) = staging_dir(path)?;
+        let tmp = staged::create(&dir, &name, &text)?;
+        let tmp_name = staged::c_name(&tmp)?;
+        let name_c = staged::c_name(&name)?;
+        if let Err(e) = staged::rename(&dir, &tmp_name, &name_c) {
+            let _ = staged::remove(&dir, &tmp);
+            return Err(e);
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        private_staging_dir(path)?;
+        let tmp = private_temp(path, &text)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 fn write_verdict_or_exit(path: Option<&str>, verdict: &Verdict) {

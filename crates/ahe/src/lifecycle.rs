@@ -29,7 +29,7 @@ use crate::install::{self, harnesses, Artifact, HookDecl, HookIntent, HookSurfac
 use crate::install::{HookEvent, InstallationPlan, Support};
 use crate::model::{collect_expr, Expr, Patterns};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -653,8 +653,16 @@ enum Claim {
 /// file: when a slot already exists, matching proof means the same key
 /// holds it (`Held`), anything else means a different key got there first
 /// (`Foreign`). Slots without proof are positional — any existing file
-/// holds them.
-fn claim_token(dir: &Path, name: &str, proof: Option<&str>) -> std::io::Result<Claim> {
+/// holds them. `identity` is this delivery's unique claim line, recorded
+/// after the proof: finalization re-checks it before mutating, because a
+/// slot reclaimed and re-claimed while the reaction ran is a *different*
+/// claim parked on the same path.
+fn claim_token(
+    dir: &Path,
+    name: &str,
+    proof: Option<&str>,
+    identity: &str,
+) -> std::io::Result<Claim> {
     // The token directory is an engine-owned namespace: private and
     // verified — both `lifecycle-tokens` and the session directory —
     // so token custody never crosses a symlinked or foreign-owned
@@ -675,7 +683,9 @@ fn claim_token(dir: &Path, name: &str, proof: Option<&str>) -> std::io::Result<C
         Ok(mut file) => {
             if let Some(proof) = proof {
                 let _ = file.write_all(proof.as_bytes());
+                let _ = file.write_all(b"\n");
             }
+            let _ = file.write_all(identity.as_bytes());
             Ok(Claim::Claimed(path))
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -736,12 +746,38 @@ fn held_outcome(dir: &Path, name: &str) -> (bool, bool) {
     }
 }
 
+/// The unique line a claimed token records so finalization can prove the
+/// slot it is about to mutate is still this delivery's claim — not a
+/// replacement a reclaim-and-reclaim cycle parked on the same path while
+/// the reaction ran. The leading `ahe-claim-<pid>-` doubles as the
+/// liveness signal the sweeper reads.
+fn claim_identity() -> String {
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "ahe-claim-{}-{}-{}",
+        std::process::id(),
+        epoch_secs(),
+        NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// Whether `path` still records `identity` — a slot reclaimed and
+/// re-claimed since carries a different claimant line, and a pending
+/// confirm or release must not mutate a replacement claim.
+fn claim_is_ours(path: &Path, identity: &str) -> bool {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().any(|line| line == identity))
+        .unwrap_or(false)
+}
+
 /// What the guard decided for this delivery.
 enum GuardClaim {
     /// No quota — a `Every` guard.
     Unbounded,
-    /// A slot was claimed; the path releases it if nothing is dispatched.
-    Claimed(PathBuf),
+    /// A slot was claimed; the path releases it if nothing is dispatched,
+    /// and the identity proves at finalization that the token is still
+    /// this delivery's.
+    Claimed(PathBuf, String),
     /// Already claimed or exhausted — the reaction must not run.
     /// `settled` means every held claim was confirmed with a recorded
     /// verdict; `vetoed` means that recorded outcome was a denial or an
@@ -788,8 +824,9 @@ fn claim_guard(
         Guard::Every => Ok(GuardClaim::Unbounded),
         Guard::OncePerSession => {
             let name = format!("{base}.once");
-            match claim_token(dir, &name, None)? {
-                Claim::Claimed(path) => Ok(GuardClaim::Claimed(path)),
+            let identity = claim_identity();
+            match claim_token(dir, &name, None, &identity)? {
+                Claim::Claimed(path) => Ok(GuardClaim::Claimed(path, identity)),
                 _ => {
                     let (settled, vetoed) = outcome(&name);
                     Ok(GuardClaim::Guarded { settled, vetoed })
@@ -809,8 +846,9 @@ fn claim_guard(
             let encoded = eval::encode_component(&typed);
             if encoded.len() <= 200 {
                 let name = format!("{base}-{encoded}.once");
-                return match claim_token(dir, &name, None)? {
-                    Claim::Claimed(path) => Ok(GuardClaim::Claimed(path)),
+                let identity = claim_identity();
+                return match claim_token(dir, &name, None, &identity)? {
+                    Claim::Claimed(path) => Ok(GuardClaim::Claimed(path, identity)),
                     _ => {
                         let (settled, vetoed) = outcome(&name);
                         Ok(GuardClaim::Guarded { settled, vetoed })
@@ -828,8 +866,9 @@ fn claim_guard(
                     typed.len(),
                     fnv1a_128(typed.as_bytes())
                 );
-                match claim_token(dir, &name, Some(&typed))? {
-                    Claim::Claimed(path) => return Ok(GuardClaim::Claimed(path)),
+                let identity = claim_identity();
+                match claim_token(dir, &name, Some(&typed), &identity)? {
+                    Claim::Claimed(path) => return Ok(GuardClaim::Claimed(path, identity)),
                     Claim::Held => {
                         let (settled, vetoed) = outcome(&name);
                         return Ok(GuardClaim::Guarded { settled, vetoed });
@@ -873,15 +912,21 @@ fn claim_guard(
                 if held.binary_search(&slot).is_ok() {
                     continue;
                 }
-                match claim_token(dir, &format!("{base}.{slot}"), None)? {
-                    Claim::Claimed(path) => {
-                        // A new claim rewrites the slot set the
-                        // exhaustion record was scanned against — the
-                        // cached verdict is stale from this moment,
-                        // before this delivery's outcome is even known.
-                        let _ = std::fs::remove_file(&marker);
-                        return Ok(GuardClaim::Claimed(path));
+                // A claim changes the slot set the exhaustion record was
+                // scanned against — invalidate it *before* the
+                // replacement token exists: a process that stops between
+                // the two operations would otherwise leave a marker
+                // whose slot list matches again, replaying a verdict the
+                // new claim never earned. A deletion that cannot land
+                // fails the claim — proceeding would keep the window.
+                if let Err(e) = std::fs::remove_file(&marker) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(e);
                     }
+                }
+                let identity = claim_identity();
+                match claim_token(dir, &format!("{base}.{slot}"), None, &identity)? {
+                    Claim::Claimed(path) => return Ok(GuardClaim::Claimed(path, identity)),
                     // The listing raced a concurrent claim — the slot is
                     // held after all; keep `held` sorted for the probes.
                     _ => held.insert(held.partition_point(|&s| s < slot), slot),
@@ -1583,15 +1628,27 @@ fn bound_contract(intent: HookIntent, contract: &mut Value) {
 /// only surface where the generic dialect's `permissionDecision` slot has
 /// a native channel. It is the same set `emit` lets a `forward` lower
 /// onto: a review verdict on any other event is a contract the host
-/// does not read.
+/// does not read. `PermissionRequest` is absent on purpose — its native
+/// verdict is `hookSpecificOutput.decision.behavior`, a different channel
+/// the classification arms below handle separately.
 fn permission_shaped(event: HookEvent) -> bool {
     matches!(
         event,
-        HookEvent::PreToolUse
-            | HookEvent::PermissionRequest
-            | HookEvent::PreShellExec
-            | HookEvent::PreMcpExec
+        HookEvent::PreToolUse | HookEvent::PreShellExec | HookEvent::PreMcpExec
     )
+}
+
+/// The native PermissionRequest verdict `hookSpecificOutput.decision`
+/// carries — `behavior` answers the pending permission question with
+/// `allow` or `deny`; the event reads neither the top-level `decision`
+/// member nor the `permissionDecision` slot other permission-shaped
+/// events consult.
+fn permission_request_decision(contract: &Value) -> Option<&Map<String, Value>> {
+    contract
+        .get("hookSpecificOutput")
+        .and_then(Value::as_object)
+        .and_then(|hso| hso.get("decision"))
+        .and_then(Value::as_object)
 }
 
 /// Whether a produced contract actually establishes a decision the
@@ -1634,6 +1691,14 @@ fn establishes_decision(harness: &str, event: HookEvent, contract: &Value) -> bo
             _ => false,
         },
         _ => {
+            if event == HookEvent::PermissionRequest {
+                return permission_request_decision(contract).is_some_and(|d| {
+                    matches!(
+                        d.get("behavior").and_then(Value::as_str),
+                        Some("allow" | "deny")
+                    )
+                });
+            }
             matches!(
                 map.get("decision").and_then(Value::as_str),
                 Some(
@@ -1686,6 +1751,12 @@ fn contract_denies(harness: &str, event: HookEvent, contract: &Value) -> bool {
             _ => false,
         },
         _ => {
+            if event == HookEvent::PermissionRequest {
+                return permission_request_decision(contract)
+                    .and_then(|d| d.get("behavior"))
+                    .and_then(Value::as_str)
+                    == Some("deny");
+            }
             matches!(top, Some("block") | Some("deny"))
                 || map.get("continue") == Some(&Value::Bool(false))
                 || (permission_shaped(event)
@@ -1919,7 +1990,7 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
             return skip(Skip::Guarded, diagnostics);
         }
         GuardClaim::Unbounded => None,
-        GuardClaim::Claimed(path) => Some(path),
+        GuardClaim::Claimed(path, identity) => Some((path, identity)),
     };
     drop(guard_lock);
 
@@ -1927,7 +1998,7 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
     // so an endpoint can deduplicate a retried dispatch.
     let idempotency = claimed
         .as_ref()
-        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .and_then(|(path, _)| path.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| format!("{}-{}", token_base(spec), epoch_secs()));
 
     let (mut contract, dispatch) = perform_reaction(spec, payload, &idempotency, &mut diagnostics);
@@ -1951,9 +2022,13 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
             // can fire. The token is ours alone, so removing it is safe;
             // the release runs under the session lock the quota scan
             // holds, so no concurrent claim can miss the freed slot.
-            if let Some(path) = &claimed {
+            if let Some((path, identity)) = &claimed {
                 match eval::lock_state(state_dir, session) {
-                    Some(_release_lock) => {
+                    // The token must still be *this* claim: a slot
+                    // reclaimed and re-claimed while the reaction ran
+                    // belongs to a newer claimant — removing it would
+                    // free a slot another delivery holds.
+                    Some(_release_lock) if claim_is_ours(path, identity) => {
                         if let Err(e) = std::fs::remove_file(path) {
                             diagnostics.push(format!("guard token release failed: {e}"));
                         }
@@ -1965,6 +2040,12 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
                                 dir.join(format!("{}.exhausted", token_base(spec))),
                             );
                         }
+                    }
+                    Some(_release_lock) => {
+                        diagnostics.push(
+                            "claim was replaced while the reaction ran — release left untouched"
+                                .into(),
+                        );
                     }
                     // A release that cannot hold the lock boundary must
                     // not mutate — the claim stays held, and an
@@ -1995,11 +2076,22 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
             // unresolved and replays as a denial for an enforcement
             // binding.
             let confirm = |diagnostics: &mut Vec<String>| {
-                if let Some(path) = &claimed {
+                if let Some((path, identity)) = &claimed {
                     // The recorded verdict rides the confirmation: a
                     // later guarded delivery replays a deny or an
                     // escalation instead of abstaining on the strength
-                    // of a bare dispatch marker.
+                    // of a bare dispatch marker. The token must still be
+                    // this delivery's claim — a slot reclaimed and
+                    // re-claimed while the reaction ran belongs to a
+                    // newer claimant whose record a late verdict would
+                    // corrupt.
+                    if !claim_is_ours(path, identity) {
+                        diagnostics.push(
+                            "claim was replaced while the reaction ran — verdict not recorded"
+                                .into(),
+                        );
+                        return;
+                    }
                     let verdict = contract_verdict(&spec.harness, spec.binding.event, &contract);
                     if let Err(e) = std::fs::OpenOptions::new()
                         .append(true)
@@ -2176,8 +2268,9 @@ fn sweep_state_dir(dir: &Path, session: &str) {
             if !aged {
                 continue;
             }
-            // One non-blocking try-lock — busy means the session is
-            // mid-transaction and cannot be proven idle: next round.
+            // The non-blocking try-lock — busy past the fork-echo retry
+            // window means the session is mid-transaction and cannot be
+            // proven idle: next round.
             let eval::LockAttempt::Held(_lock) = eval::try_lock_named(dir, &enc) else {
                 continue;
             };
@@ -2188,7 +2281,12 @@ fn sweep_state_dir(dir: &Path, session: &str) {
             let all_stale = std::fs::read_dir(&path)
                 .map(|entries| entries.flatten().all(|e| stale(&e.path())))
                 .unwrap_or(false);
-            if all_stale {
+            // Even a fully stale-looking token set can contain a live
+            // claim — a delivery whose reaction outlasts the TTL holds
+            // its token until finalization, and reclaiming it would let
+            // a later claim reuse the path and collect the original
+            // delivery's verdict.
+            if all_stale && !has_live_claim(&path) {
                 let _ = std::fs::remove_dir_all(&path);
             }
         }
@@ -2205,6 +2303,47 @@ fn sweep_state_dir(dir: &Path, session: &str) {
             }
         }
     }
+}
+
+/// Whether any token in `dir` is held by a live claimant: a claim line
+/// `ahe-claim-<pid>-…` whose process still runs. Reclaiming a live
+/// claim's directory would let a later delivery reuse the token path and
+/// collect the original delivery's verdict; an abandoned claim's pid is
+/// gone and the directory reclaims normally.
+#[cfg(unix)]
+fn has_live_claim(dir: &Path) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                .any(|text| {
+                    text.lines().any(|line| {
+                        let Some(rest) = line.strip_prefix("ahe-claim-") else {
+                            return false;
+                        };
+                        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<i32>().ok())
+                        else {
+                            return false;
+                        };
+                        // kill(pid, 0) probes existence — EPERM still
+                        // means the process is alive, just not ours.
+                        (unsafe { kill(pid, 0) }) == 0
+                            || std::io::Error::last_os_error().raw_os_error() == Some(1)
+                    })
+                })
+        })
+        .unwrap_or(false)
+}
+
+/// Platforms without a pid liveness probe cannot prove a claim live —
+/// reclamation falls back to mtime evidence only.
+#[cfg(not(unix))]
+fn has_live_claim(_dir: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -2926,6 +3065,93 @@ mod tests {
             issues.iter().any(|i| i.contains("not an https URL")),
             "{issues:?}"
         );
+    }
+
+    #[test]
+    fn permission_request_answers_ride_their_own_channel() {
+        // The generic dialect's PermissionRequest verdict is
+        // `hookSpecificOutput.decision.behavior` — a top-level `decision`
+        // or the `permissionDecision` slot are not read by the event.
+        let block = crate::emit::emit(
+            "claude",
+            HookEvent::PermissionRequest.into(),
+            &crate::eval::Response {
+                decision: crate::eval::Decision::Block,
+                reasons: vec!["no".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            block["hookSpecificOutput"]["decision"]["behavior"],
+            Value::from("deny")
+        );
+        assert!(establishes_decision(
+            "claude",
+            HookEvent::PermissionRequest,
+            &block
+        ));
+        assert!(contract_denies(
+            "claude",
+            HookEvent::PermissionRequest,
+            &block
+        ));
+        assert_eq!(
+            contract_verdict("claude", HookEvent::PermissionRequest, &block),
+            "deny"
+        );
+        // The other permission-shaped events' contract establishes and
+        // denies nothing on PermissionRequest.
+        let foreign = json!({
+            "decision": "block",
+            "hookSpecificOutput": {"permissionDecision": "deny"}
+        });
+        assert!(!establishes_decision(
+            "claude",
+            HookEvent::PermissionRequest,
+            &foreign
+        ));
+        assert!(!contract_denies(
+            "claude",
+            HookEvent::PermissionRequest,
+            &foreign
+        ));
+        // An allow behavior passes.
+        let allow = json!({"hookSpecificOutput": {"decision": {"behavior": "allow"}}});
+        assert!(establishes_decision(
+            "claude",
+            HookEvent::PermissionRequest,
+            &allow
+        ));
+        assert_eq!(
+            contract_verdict("claude", HookEvent::PermissionRequest, &allow),
+            "pass"
+        );
+    }
+
+    #[test]
+    fn a_replaced_claim_is_not_finalized_and_a_live_claim_is_not_reclaimed() {
+        let dir = std::env::temp_dir().join(format!("ahe-claimid-{}", std::process::id()));
+        let tokens = token_dir(&dir, "s1");
+        std::fs::create_dir_all(&tokens).unwrap();
+        let token = tokens.join("ops-call.once");
+        let identity = claim_identity();
+        // The token records this delivery's claim line — finalization
+        // proves custody by it.
+        std::fs::write(&token, &identity).unwrap();
+        assert!(claim_is_ours(&token, &identity));
+        // A reclaim-and-reclaim cycle parks a different claim on the same
+        // path — the pending confirm or release must not touch it.
+        std::fs::write(&token, claim_identity()).unwrap();
+        assert!(!claim_is_ours(&token, &identity));
+        // A stale token dir whose claim's process still runs is not
+        // reclaimable — the live claimant will still finalize it.
+        std::fs::write(&token, format!("ahe-claim-{}-0-0", std::process::id())).unwrap();
+        assert!(has_live_claim(&tokens));
+        // A dead claimant's dir is reclaimable.
+        std::fs::write(&token, "ahe-claim-99999999-0-0").unwrap();
+        assert!(!has_live_claim(&tokens));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

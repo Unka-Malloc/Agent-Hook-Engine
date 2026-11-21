@@ -817,6 +817,21 @@ impl std::error::Error for InstallError {
 pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, InstallError> {
     let plan = bundle.plan().map_err(InstallError::Invalid)?;
     let fingerprint = fingerprint(&plan);
+    // Bundle mutations under one install root serialize on the install
+    // lock: the conflict check, the apply and the ledger commit must not
+    // interleave with another install or an uninstall rewriting the same
+    // targets — an unsynchronized window is how a rollback restores over
+    // a file a concurrent mutation already moved on from. A lock that
+    // cannot be held refuses the mutation entirely.
+    let install_lock =
+        crate::eval::lock_named(root, "install").ok_or_else(|| InstallError::Ledger {
+            path: root.join(".ahe-lock").join("install"),
+            source: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "install root lock unavailable — bundle mutations cannot be serialized",
+            ),
+            unrestored: Vec::new(),
+        })?;
     // A target can change between the registered baseline and the apply:
     // `apply_plan_prepared` refuses on `BaselineDrift`, which rolls back
     // what it wrote — the whole check+register+apply then retries so
@@ -889,7 +904,12 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                     mode: artifact.mode.clone(),
                     fragment: artifact.content.clone(),
                     original: original.clone(),
-                    contributions: contributions(artifact, original.as_deref(), state.doc.as_ref()),
+                    contributions: contributions(
+                        &artifact.mode,
+                        &artifact.content,
+                        original.as_deref(),
+                        state.doc.as_ref(),
+                    ),
                     // Explicitly unproven at park time — distinct from a
                     // legacy record's absent field, which a committed
                     // ledger reads as implicit ownership.
@@ -959,6 +979,30 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         for artifact in &mut ledger.artifacts {
             let target = root.join(&artifact.path);
             artifact.applied = if apply.changed.contains(&target) {
+                // A resumed merge owns only what this apply demonstrably
+                // added: entries a user (or any writer) merged between the
+                // crash and the retry sit inside the parked record's
+                // contribution list but were never the engine's —
+                // recompute against the bytes this attempt found so
+                // uninstall removes our additions, not theirs.
+                if resume {
+                    let relative = PathBuf::from(&artifact.path);
+                    if let Some((_, original, _)) = apply
+                        .originals
+                        .iter()
+                        .find(|(path, _, _)| path == &relative)
+                    {
+                        let doc = original
+                            .as_deref()
+                            .and_then(|text| parse_document(text).ok());
+                        artifact.contributions = contributions(
+                            &artifact.mode,
+                            &artifact.fragment,
+                            original.as_deref(),
+                            doc.as_ref(),
+                        );
+                    }
+                }
                 Some(AppliedOwnership::Written)
             } else if resume {
                 // Unprovable only where the record carries no evidence —
@@ -1004,6 +1048,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             // A stray pending record means a previous commit crashed after
             // writing the ledger — clean it up and report idempotent success.
             let _ = remove_confined(root, &pending_relative(&bundle.name));
+            release_install_lock(root, install_lock);
             return Ok(InstallReport {
                 name: bundle.name.clone(),
                 reinstalled: true,
@@ -1033,6 +1078,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         // Committed — the pending record's job is done.
         let _ = remove_confined(root, &pending_relative(&bundle.name));
         let _ = remove_dir_confined(root, Path::new(PENDING_DIR));
+        release_install_lock(root, install_lock);
         return Ok(InstallReport {
             name: bundle.name.clone(),
             reinstalled: false,
@@ -1041,6 +1087,17 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             ledger: ledger_file,
         });
     }
+}
+
+/// Release the install-root lock and clean the lockfile it held — the
+/// last act of a committed mutation: unlinking while still holding is
+/// the dotlock release order, so the file is gone the moment the next
+/// contender's open lands. The lock directory goes only when nothing
+/// else lives in it — a shared state root may hold session locks there.
+fn release_install_lock(root: &Path, lock: crate::eval::StateLock) {
+    let _ = std::fs::remove_file(root.join(".ahe-lock").join("install"));
+    let _ = std::fs::remove_dir(root.join(".ahe-lock"));
+    drop(lock);
 }
 
 fn ledger_text(ledger: &Ledger) -> String {
@@ -1054,14 +1111,15 @@ fn ledger_text(ledger: &Ledger) -> String {
 /// bytes decide drift at restore) and when the contribution cannot be
 /// computed, in which case the fragment stands in.
 fn contributions(
-    artifact: &Artifact,
+    mode: &WriteMode,
+    fragment_text: &str,
     original: Option<&str>,
     original_doc: Option<&Value>,
 ) -> Option<Value> {
-    let WriteMode::JsonMerge { at } = &artifact.mode else {
+    let WriteMode::JsonMerge { at } = mode else {
         return None;
     };
-    let fragment: Value = serde_json::from_str(&artifact.content).ok()?;
+    let fragment: Value = serde_json::from_str(fragment_text).ok()?;
     let parsed = original.and_then(|text| parse_document(text).ok());
     let original = original_doc.or(parsed.as_ref());
     let subtree = original.and_then(|doc| lookup_at(doc, at));
@@ -1205,6 +1263,15 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
             name: name.to_owned(),
         });
     }
+    // Restores, rewrites and the ledger removal share the install lock
+    // with `install_bundle` — mutations under one root must not
+    // interleave.
+    let install_lock =
+        crate::eval::lock_named(root, "install").ok_or_else(|| UninstallError::Restore {
+            failures: vec![
+                "install root lock unavailable — bundle mutations cannot be serialized".to_owned(),
+            ],
+        })?;
     let ledger_file = ledger_path(root, name);
     let pending_file = root.join(pending_relative(name));
     // A committed ledger, or the pending record an interrupted install
@@ -1245,7 +1312,10 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
                             message: "pending record is not an owner-only engine file".to_owned(),
                         })
                     }
-                    LedgerRead::Missing => return Ok(UninstallReport::default()),
+                    LedgerRead::Missing => {
+                        release_install_lock(root, install_lock);
+                        return Ok(UninstallReport::default());
+                    }
                 }
             }
         }
@@ -1316,6 +1386,7 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
     let _ = remove_dir_confined(root, Path::new(LEDGER_DIR));
     let _ = remove_dir_confined(root, Path::new(PENDING_DIR));
     let _ = remove_dir_confined(root, Path::new(super::ENGINE_NAMESPACE));
+    release_install_lock(root, install_lock);
     Ok(report)
 }
 

@@ -423,27 +423,40 @@ fn flock_exclusive(fd: i32, nonblocking: bool) -> Result<bool, std::io::Error> {
     }
 }
 
-/// One non-blocking attempt to hold an exclusive lock on `path` — the
-/// sweeper's dedicated probe. `Busy` means a live holder is
-/// mid-transaction: the entry is left for the next round, not waited on.
+/// A bounded sequence of non-blocking attempts to hold an exclusive lock
+/// on `path` — the sweeper's dedicated probe. `Busy` means a live holder
+/// is mid-transaction: the entry is left for the next round, not waited
+/// on. A forked child shares its parent's open file description — flock
+/// included — until exec, so a process spawning children right as a
+/// holder releases reports a brief echo of the finished transaction; a
+/// few yields worth of retries separates that echo (microseconds) from a
+/// live hold (the transaction's whole span).
 #[cfg(unix)]
 fn try_lock_file(path: &std::path::Path) -> LockAttempt {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-    {
-        Err(_) => LockAttempt::Failed,
-        Ok(file) => match flock_exclusive(file.as_raw_fd(), true) {
-            Ok(true) => LockAttempt::Held(StateLock(file)),
-            Ok(false) => LockAttempt::Busy,
-            Err(_) => LockAttempt::Failed,
-        },
+    const ATTEMPTS: u32 = 8;
+    for attempt in 0..ATTEMPTS {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+        {
+            Err(_) => return LockAttempt::Failed,
+            Ok(file) => match flock_exclusive(file.as_raw_fd(), true) {
+                Ok(true) => return LockAttempt::Held(StateLock(file)),
+                Ok(false) if attempt + 1 < ATTEMPTS => {
+                    std::thread::yield_now();
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                Ok(false) => return LockAttempt::Busy,
+                Err(_) => return LockAttempt::Failed,
+            },
+        }
     }
+    unreachable!()
 }
 
 /// Claim an exclusive lock on `path` — the platform wait a foreground
