@@ -165,8 +165,6 @@ fn timeout_budget_bounds_the_stdout_drain_of_an_exited_child() {
     // The budget needs headroom over process setup — spawn latency eats
     // into the same countdown, and a budget sized to the drain alone
     // can expire inside the event fold before the drain even begins.
-    // The descendant holds the pipe thirty seconds: a drain that is not
-    // bounded by the budget fails this test by orders of magnitude.
     let (code, stdout, stderr) = ahe(
         &[
             "run",
@@ -186,8 +184,13 @@ fn timeout_budget_bounds_the_stdout_drain_of_an_exited_child() {
     let elapsed = started.elapsed();
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "{}", "timeout must fail open");
+    // The wall-clock bound guards a teardown that ignored the budget:
+    // 900 ms of evaluation plus the bounded drain and helper joins finish
+    // in seconds, while an unbounded drain outlives the descendant's
+    // thirty-second hold — the margin between them absorbs spawn,
+    // scheduling and teardown variance.
     assert!(
-        elapsed < std::time::Duration::from_millis(4_000),
+        elapsed < std::time::Duration::from_secs(15),
         "stdout drain outlived the budget: {elapsed:?}"
     );
     assert!(

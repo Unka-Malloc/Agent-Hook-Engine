@@ -197,6 +197,7 @@ fn a4aa_timeout_is_bounded_fail_open_and_structured() {
         "handlers": [{
             "on": "pre_tool_use",
             "steps": [
+                {"op": "checkpoint_set", "key": "phase", "value": {"op": "lit", "v": "before-slow"}},
                 {"op": "run", "argv": slow_argv(), "timeout_ms": 60_000},
                 {"op": "block", "reason": "must never be reached after a timeout"}
             ]
@@ -220,8 +221,11 @@ fn a4aa_timeout_is_bounded_fail_open_and_structured() {
         elapsed < Duration::from_secs(15),
         "invocation was not bounded: {elapsed:?}"
     );
-    // Nothing commits on timeout: no partial state file.
-    assert!(!case.state_dir().join("a4aa-timeout.json").exists());
+    // Nothing commits on timeout: the checkpoint step queued a state op the
+    // commit path would replay, so an invocation that failed to stop early
+    // would leave the session file behind — the canonical checkpoint path,
+    // derived by the engine itself, must stay absent.
+    assert!(!ahe::eval::State::path_in(&case.state_dir(), "a4aa-timeout").exists());
 
     let verdict = case.verdict();
     assert_eq!(verdict["timed_out"], true);
