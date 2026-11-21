@@ -237,6 +237,16 @@ fn conflicts_for(
             });
         }
     }
+    // A pending record under this name is the same "installed with
+    // different content" fact a committed ledger is — the install would
+    // refuse on it, so the preview must say so too.
+    if let Some(own) = pending.iter().find(|ledger| ledger.name == bundle.name) {
+        if own.fingerprint() != fingerprint(plan) {
+            conflicts.push(BundleConflict::AlreadyInstalled {
+                name: bundle.name.clone(),
+            });
+        }
+    }
     for (index, artifact) in plan.artifacts.iter().enumerate() {
         let path = root.join(&artifact.path);
         let mut claimed = false;
@@ -371,6 +381,14 @@ struct LedgerArtifact {
     /// The host bytes before this bundle installed, `None` when absent.
     #[serde(default)]
     original: Option<String>,
+    /// The bytes this install intended to write — recorded with the
+    /// write intent so an `Intent` mark parked before a crash can be
+    /// reconciled: live bytes equal to `original` prove the write never
+    /// ran, equal to `written` prove it landed, and anything else is
+    /// foreign content whose ownership stays uncertain (`Unknown`)
+    /// rather than claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    written: Option<String>,
     /// The entries the merge actually contributed — the fragment minus
     /// entries the host document already carried at install time. Entries
     /// a host supplied itself stay host-owned: uninstall removes this,
@@ -764,8 +782,63 @@ fn reconcile_intents(root: &Path, ledger: &mut Ledger) {
             // An unreadable target cannot prove the write never ran.
             Err(_) => AppliedOwnership::Written,
             Ok(live) if live == artifact.original => AppliedOwnership::Unwritten,
+            // Live bytes equal to the recorded intent prove this write
+            // landed; anything else is a foreign edit the intent mark
+            // must not claim — ownership stays uncertain and restore
+            // preserves the file rather than removing proven-nothing.
+            Ok(live)
+                if artifact
+                    .written
+                    .as_deref()
+                    .is_some_and(|w| live.as_deref() == Some(w)) =>
+            {
+                AppliedOwnership::Written
+            }
+            Ok(_) if artifact.written.is_some() => AppliedOwnership::Unknown,
+            // Legacy pending records carry no `written` — the old
+            // conservative reading stands.
             Ok(_) => AppliedOwnership::Written,
         });
+    }
+}
+
+/// Fold a pending journal's evidence into the committed ledger the
+/// retry or uninstall starts from. A reinstall's writes prove ownership
+/// the first ledger lacks: the more-proven `applied` mark wins
+/// (`Written` over `Unwritten`/`Unknown`), contributions union so an
+/// earlier attempt's surviving entries stay owned, the committed
+/// `original` stays the restore anchor — it is the earliest observed
+/// baseline — and a pending artifact the committed record never had
+/// joins as its own evidence.
+fn merge_pending_evidence(ledger: &mut Ledger, pending: &Ledger) {
+    for park in &pending.artifacts {
+        let Some(record) = ledger
+            .artifacts
+            .iter_mut()
+            .find(|record| record.path == park.path)
+        else {
+            ledger.artifacts.push(park.clone());
+            continue;
+        };
+        let rank = |applied: &Option<AppliedOwnership>| match applied {
+            // A committed ledger's absent field implies ownership the
+            // same way `Written` does.
+            Some(AppliedOwnership::Written) | None => 3,
+            Some(AppliedOwnership::Intent) => 2,
+            Some(AppliedOwnership::Unwritten) => 1,
+            Some(AppliedOwnership::Unknown) => 0,
+        };
+        if rank(&park.applied) > rank(&record.applied) {
+            record.applied = park.applied;
+        }
+        record.contributions =
+            union_contributions(&record.contributions, park.contributions.as_ref());
+        if record.original.is_none() {
+            record.original = park.original.clone();
+        }
+        if park.written.is_some() {
+            record.written = park.written.clone();
+        }
     }
 }
 
@@ -938,7 +1011,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         let ledgers = load_ledgers(root);
         let pending_records = load_pending_records(root);
         let states = prepare_targets(root, &plan);
-        let mut conflicts = conflicts_for(root, bundle, &plan, &ledgers, &pending_records, &states);
+        let conflicts = conflicts_for(root, bundle, &plan, &ledgers, &pending_records, &states);
 
         // A pending record survives an interrupted install. Same fingerprint
         // means a retry of the same plan — its recorded originals are the
@@ -953,12 +1026,9 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         })?;
         let resume = match &pending {
             Some(pending) if pending.fingerprint() == fingerprint => !parked_here,
-            Some(_) => {
-                conflicts.push(BundleConflict::AlreadyInstalled {
-                    name: bundle.name.clone(),
-                });
-                false
-            }
+            // A different pending plan already surfaced as
+            // `AlreadyInstalled` in the shared conflict pass.
+            Some(_) => false,
             None => false,
         };
         if !conflicts.is_empty() {
@@ -970,12 +1040,17 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         let committed = ledgers.iter().find(|ledger| ledger.name == bundle.name);
         let reinstalled = committed.is_some_and(|ledger| ledger.fingerprint() == fingerprint);
 
-        // A committed record with the same fingerprint carries evidence a
-        // pending record never gathered — the parked record's ownership
-        // state is all-unproven, so resuming it over the committed one
-        // would discard what the first commit already proved.
+        // A committed record carries the first install's evidence — the
+        // pending journal parked by an interrupted reinstall may prove
+        // writes the committed record never saw, so reconcile it in:
+        // established ownership survives and only the journal's newer
+        // marks augment it.
         let mut ledger = if reinstalled {
-            committed.expect("checked").clone()
+            let mut ledger = committed.expect("checked").clone();
+            if let Some(journal) = &pending {
+                merge_pending_evidence(&mut ledger, journal);
+            }
+            ledger
         } else if let Some(pending) = pending.filter(|_| resume) {
             pending
         } else {
@@ -996,6 +1071,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                     mode: artifact.mode.clone(),
                     fragment: artifact.content.clone(),
                     original: original.clone(),
+                    written: None,
                     contributions: contributions(
                         &artifact.mode,
                         &artifact.content,
@@ -1050,20 +1126,39 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             ledger
         };
 
+        // The reinstall journal parks before the first write for the
+        // same crash-window reason the first install's record does: a
+        // stop mid-apply leaves ownership marks the retry reconciles
+        // against the committed ledger instead of losing every write
+        // the interrupted reinstall made.
+        if reinstalled {
+            crate::eval::private_dir(&root.join(PENDING_DIR)).map_err(|source| {
+                InstallError::Ledger {
+                    path: root.join(PENDING_DIR),
+                    source,
+                    unrestored: Vec::new(),
+                }
+            })?;
+            write_confined(root, &pending_relative(&bundle.name), &ledger_text(&ledger)).map_err(
+                |source| InstallError::Ledger {
+                    path: pending_file.clone(),
+                    source,
+                    unrestored: Vec::new(),
+                },
+            )?;
+        }
+
         // Durable per-write evidence: each artifact the apply lands is
         // recorded into the pending record before the next write, so a
         // crash mid-apply leaves ownership marks an uninstall (or the
         // resuming install) can act on instead of an all-`Unknown`
-        // record that preserves a hook it cannot prove it wrote. The
-        // committed ledger of a reinstall carries its own durable
-        // evidence and is reconciled at commit; it needs no pending
-        // shadow. A persist failure rolls the apply back like a write
-        // failure — unrecorded writes are exactly what this closes.
-        let persist_evidence = !reinstalled;
+        // record that preserves a hook it cannot prove it wrote. A
+        // reinstall journals the same way — its committed ledger cannot
+        // see writes it never made, so an interrupted reinstall needs a
+        // parked shadow the commit reconciles. A persist failure rolls
+        // the apply back like a write failure — unrecorded writes are
+        // exactly what this closes.
         let mut on_applied = |applied: &Applied, stage: WriteStage| -> io::Result<()> {
-            if !persist_evidence {
-                return Ok(());
-            }
             let Some(record) = ledger
                 .artifacts
                 .iter_mut()
@@ -1075,6 +1170,10 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 WriteStage::Intent => AppliedOwnership::Intent,
                 WriteStage::Landed => AppliedOwnership::Written,
             });
+            // The intent record carries the bytes about to be written:
+            // a resume reconciling `Intent` can prove the write landed
+            // instead of claiming whatever foreign bytes it finds.
+            record.written = Some(applied.written.clone());
             let doc = applied
                 .original
                 .as_deref()
@@ -1137,7 +1236,13 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                             doc.as_ref(),
                         );
                         if resume {
-                            artifact.contributions = owned;
+                            // The parked record's contributions describe
+                            // what earlier writes proved — unioning the
+                            // retry's newly owned entries keeps both; a
+                            // replacement would drop an entry the first
+                            // attempt added that the retry never rewrote.
+                            artifact.contributions =
+                                union_contributions(&artifact.contributions, owned.as_ref());
                             // The parked attempt's recorded original is
                             // stale once a retry proved *it* wrote the
                             // file: bytes merged between the attempts (a
@@ -1535,6 +1640,19 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
     }
     let mut ledger = ledger;
     reconcile_intents(root, &mut ledger);
+    // The committed record won the lookup, but an interrupted reinstall
+    // may have parked a journal proving writes the committed record
+    // never recorded — its marks reconcile the same way a resume does.
+    if record_relative == ledger_relative(name) {
+        if let Ok(LedgerRead::Trusted(text)) = read_ledger_record(root, &pending_relative(name)) {
+            if let Ok(mut journal) = serde_json::from_str::<Ledger>(&text) {
+                if journal.schema == LEDGER_SCHEMA {
+                    reconcile_intents(root, &mut journal);
+                    merge_pending_evidence(&mut ledger, &journal);
+                }
+            }
+        }
+    }
     ledger
         .verify(name)
         .map_err(|message| UninstallError::UntrustedLedger {

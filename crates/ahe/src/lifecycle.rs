@@ -913,10 +913,12 @@ fn claim_guard(
             let typed = key.to_string();
             let encoded = eval::encode_component(&typed);
             let name = format!("{base}-{encoded}.once");
-            // The injective name wins whenever the whole filename fits a
-            // 255-byte component — the encoder bounds its own output, not
-            // the join, so a long binding plus any key can still overflow.
-            if name.len() <= 255 {
+            // The injective name wins only when the whole filename fits a
+            // 255-byte component *and* the encoding kept the full key —
+            // a `%k` digest form is distinguishable but carries no proof,
+            // so it takes the digest chain below where the token body
+            // records the complete typed key for collision checks.
+            if !encoded.starts_with("%k") && name.len() <= 255 {
                 let identity = claim_identity();
                 return match claim_token(dir, &name, None, &identity)? {
                     Claim::Claimed(path) => Ok(GuardClaim::Claimed(path, identity)),
@@ -2894,7 +2896,7 @@ mod tests {
                 )
             },
         };
-        let payload = json!({"k": "k".repeat(120)});
+        let payload = json!({"k": "k".repeat(400)});
         assert!(
             fire(&spec, &payload, "s1", None).fired,
             "an overlong token name must claim through the digest slot"
@@ -2904,6 +2906,72 @@ mod tests {
             let name = entry.unwrap().file_name();
             assert!(name.len() <= 255, "token name {} exceeds 255", name.len());
         }
+        let body = std::fs::read_to_string(&marker).expect("marker");
+        assert_eq!(body.lines().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_digest_slot_chains_past_a_foreign_key_occupant() {
+        // A `%k`/digest name is distinguishable but not proof-bearing:
+        // when the slot the digest picks already holds a *different*
+        // typed key, the claim must chain onto the next indexed slot —
+        // two caller-chosen dimensions never share one quota.
+        let dir = std::env::temp_dir().join(format!("ahe-foreign-token-{}", std::process::id()));
+        let marker = dir.join("marker");
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                guard: Guard::OncePer {
+                    key: Expr::Payload {
+                        path: "k".to_owned(),
+                    },
+                },
+                ..binding(
+                    "once",
+                    HookEvent::Stop,
+                    Reaction::Command {
+                        command: format!("echo x >> {}", marker.display()),
+                    },
+                )
+            },
+        };
+        // Plant the foreign occupant exactly where this key's digest
+        // slot lands: same name, different proof line.
+        let typed = json!("k".repeat(400)).to_string();
+        let name = format!(
+            "{}-k{}-{:032x}.once",
+            token_base(&spec),
+            typed.len(),
+            eval::fnv1a_128(typed.as_bytes())
+        );
+        let tokens = token_dir(&dir, "s1");
+        std::fs::create_dir_all(&tokens).expect("token dir");
+        std::fs::write(tokens.join(&name), "\"a-different-key\"\nahe-claim-0-0-0\n")
+            .expect("foreign token");
+
+        let payload = json!({"k": "k".repeat(400)});
+        assert!(
+            fire(&spec, &payload, "s1", None).fired,
+            "a foreign occupant chains the claim onto the next slot"
+        );
+        assert_eq!(
+            fire(&spec, &payload, "s1", None).skipped,
+            Some(Skip::Guarded),
+            "the chained claim — not the foreign slot — holds the key"
+        );
+        let held: Vec<_> = std::fs::read_dir(&tokens)
+            .expect("token dir")
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            held.iter().any(|n| n.ends_with("-1.once")),
+            "the chained claim took the indexed sibling: {held:?}"
+        );
         let body = std::fs::read_to_string(&marker).expect("marker");
         assert_eq!(body.lines().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);

@@ -92,17 +92,16 @@ impl HarnessCaps {
             return *s;
         }
         match self.family {
-            // Cursor's `additional_context` is envelope-level — every
-            // event the family wires carries it the same way.
-            "cursor" => Support::Supported,
             // Antigravity delivers context on the contracts that carry
-            // it: injectSteps on UserPromptSubmit/PostAgentResponse and
-            // the documented `reason` merge on PreToolUse. Its remaining
-            // events accept nothing but a decision (or nothing at all).
+            // it: injectSteps on SessionStart/UserPromptSubmit/
+            // PostAgentResponse. PreToolUse's `reason` is the decision's
+            // reason — a context-only response has no documented slot,
+            // and its remaining events accept nothing but a decision
+            // (or nothing at all).
             "antigravity" => {
                 if matches!(
                     ev,
-                    HookEvent::PreToolUse
+                    HookEvent::SessionStart
                         | HookEvent::UserPromptSubmit
                         | HookEvent::PostAgentResponse
                 ) {
@@ -175,9 +174,26 @@ const CLAUDE_CONTEXT: &[(HookEvent, Support)] = &[
     (HookEvent::SubagentStop, S),
 ];
 
+/// Cursor's documented `additional_context` output events — the field
+/// sits in the per-event output contract of postToolUse,
+/// postToolUseFailure and sessionStart only; beforeSubmitPrompt, stop
+/// and friends have no context slot.
+const CURSOR_CONTEXT: &[(HookEvent, Support)] = &[
+    (HookEvent::SessionStart, S),
+    (HookEvent::PostToolUse, S),
+    (HookEvent::PostToolUseFailure, S),
+];
+
+/// Codex's documented `hookSpecificOutput.additionalContext` events —
+/// sessionStart and userPromptSubmit (codex hooks reference).
+const CODEX_CONTEXT: &[(HookEvent, Support)] = &[
+    (HookEvent::SessionStart, S),
+    (HookEvent::UserPromptSubmit, S),
+];
+
 /// Copilot's documented `additionalContext` events — sessionStart and
-/// subagentStart accept it; every other event's output contract is
-/// unprobed or absent.
+/// subagentStart accept it at the top level of the response; every
+/// other event's output contract is unprobed or absent.
 const COPILOT_CONTEXT: &[(HookEvent, Support)] =
     &[(HookEvent::SessionStart, S), (HookEvent::SubagentStart, S)];
 
@@ -427,7 +443,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             events: CODEX_EVENTS,
             actions: CODEX_ACTIONS,
             verdict_events: PERMISSION_REQUEST_VERDICT,
-            context_events: &[],
+            context_events: CODEX_CONTEXT,
             event_names: &[],
             payload_fields: &["source"],
             scope: ScopeCaps { tool: S, args: S },
@@ -437,9 +453,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             events: CURSOR_EVENTS,
             actions: CURSOR_ACTIONS,
             verdict_events: &[],
-            // Cursor's `systemMessage` is envelope-level — every event
-            // carries it the same way.
-            context_events: &[],
+            context_events: CURSOR_CONTEXT,
             event_names: &[],
             payload_fields: &[],
             scope: ScopeCaps { tool: S, args: S },
@@ -495,7 +509,10 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             scope: ScopeCaps { tool: X, args: X },
         },
         "copilot" => HarnessCaps {
-            family: "generic",
+            // The flat bundle's response reads `additionalContext` at
+            // the top level — its own contract family, not the generic
+            // hookSpecificOutput dialect.
+            family: "copilot",
             events: COPILOT_EVENTS,
             // The flat bundle's response contract is unprobed — every
             // action kind refuses rather than guessing a verdict shape.

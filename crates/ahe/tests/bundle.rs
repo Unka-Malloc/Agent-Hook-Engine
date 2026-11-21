@@ -1093,6 +1093,109 @@ fn an_intent_marked_write_reconciles_against_the_live_file() {
 }
 
 #[test]
+fn an_intent_marked_write_never_claims_foreign_bytes() {
+    // Crash order: intent persisted, write never ran, the user then
+    // edited the target. Live bytes match neither the recorded baseline
+    // nor the recorded intent — the mark must not be promoted to
+    // `Written`, or uninstall would strip a user's own edit.
+    let home = TempHome::new("intent-foreign");
+    let before = r#"{
+  "hooks": {"Stop": []}
+}
+"#;
+    home.write(".claude/settings.json", before);
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    let committed = home.path().join(".ahe/bundles/a4aa-core.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(&committed, home.path().join(".ahe/pending/a4aa-core.json")).unwrap();
+    record["artifacts"][0]["applied"] = serde_json::json!("intent");
+    record["artifacts"][0]["original"] = serde_json::json!(before);
+    record["artifacts"][0]["written"] = serde_json::json!("{\"hooks\":{\"Stop\":[\"a.sh\"]}}");
+    home.write_engine(
+        ".ahe/pending/a4aa-core.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    // The foreign edit lands after the intent — neither baseline nor
+    // recorded write.
+    let foreign = r#"{
+  "hooks": {"Stop": [], "User": true}
+}
+"#;
+    home.write(".claude/settings.json", foreign);
+
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert!(report.restored.is_empty() && report.removed.is_empty());
+    assert_eq!(
+        fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
+        foreign
+    );
+}
+
+#[test]
+fn an_interrupted_reinstall_journal_reconciles_into_the_committed_ledger() {
+    // Reinstalls journal writes to pending like first installs do: a
+    // committed ledger that says `Unwritten` — the first install found
+    // the file already matching — plus a journal proving the reinstall
+    // rewrote it must still uninstall the engine's own write.
+    let home = TempHome::new("reinstall-journal");
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    // Simulate an interrupted reinstall: the journal parked mid-apply
+    // carries `applied` marks the committed record lacks.
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    let journal = fs::read_to_string(home.path().join(".ahe/bundles/a4aa-core.json")).unwrap();
+    home.write_engine(".ahe/pending/a4aa-core.json", &journal);
+
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert_eq!(report.restored.len() + report.removed.len(), 1);
+    assert!(!home.exists(".claude/settings.json"));
+}
+
+#[test]
+fn a_conflicts_preview_reports_a_different_pending_plan() {
+    // `bundle_conflicts` must see what `install_bundle` sees: a parked
+    // pending record under this name with a different fingerprint is
+    // `AlreadyInstalled`, not an invisible gap between preview and
+    // refusal.
+    let home = TempHome::new("preview-pending");
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(
+        home.path().join(".ahe/bundles/a4aa-core.json"),
+        home.path().join(".ahe/pending/a4aa-core.json"),
+    )
+    .unwrap();
+    // A different plan under the same name: preview and install agree.
+    let other = crate::bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::SessionStart, "b.sh")],
+    );
+    let conflicts = ahe::install::bundle_conflicts(home.path(), &other).expect("conflicts preview");
+    assert!(
+        conflicts.contains(&ahe::install::BundleConflict::AlreadyInstalled {
+            name: "a4aa-core".to_owned(),
+        })
+    );
+}
+
+#[test]
 fn a_baseline_drift_before_apply_reregisters_the_pending_record() {
     let home = TempHome::new("drift-reregister");
     home.write(

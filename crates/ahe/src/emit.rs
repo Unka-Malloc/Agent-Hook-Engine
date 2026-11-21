@@ -91,6 +91,13 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
             .map(|(_, s)| *s)
             .unwrap_or(Support::Unknown)
     };
+    // Context reaches the wire where the event's contract documents a
+    // channel — or, on antigravity's PreToolUse, folded into the
+    // decision's `reason`, a slot that exists only alongside a ruling.
+    let context_reachable = caps.context_support(ev) == Support::Supported
+        || (caps.family == "antigravity"
+            && ev == HookEvent::PreToolUse
+            && rsp.decision != Decision::None);
     let mut refused = Vec::new();
     for k in used_kinds(rsp) {
         // A delivered allow/deny rides the event's own decision object
@@ -108,8 +115,15 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
             // Context is an event-specific contract on this dialect — a
             // harness that records no channel for the event (SessionEnd
             // discards every output field) must refuse the text rather
-            // than emit a field the host never reads.
-            caps.context_support(ev)
+            // than emit a field the host never reads. Antigravity's
+            // PreToolUse folds context into the decision's `reason` —
+            // a channel that exists only alongside a decision, so a
+            // context-only response on it refuses too.
+            if context_reachable {
+                Support::Supported
+            } else {
+                caps.context_support(ev)
+            }
         } else if matches!(k, ActionKind::Block | ActionKind::Approve) {
             match caps.verdict_support(ev) {
                 Support::Unknown => base,
@@ -117,7 +131,7 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
             }
         } else if base == Support::Partial
             && matches!(k, ActionKind::Followup | ActionKind::SystemMessage)
-            && caps.context_support(ev) != Support::Supported
+            && !context_reachable
         {
             // A Partial kind lowers onto the context channel — when this
             // event carries none, the fold would drop the intent silently.
@@ -274,15 +288,19 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                 }
                 Value::Object(o)
             }
-            // PreInvocation and PostInvocation share the injectSteps shape —
-            // the only context channel on those events. Decisions and
-            // overwrite have no channel; unwired events refuse outright.
-            HookEvent::UserPromptSubmit | HookEvent::PostAgentResponse => {
+            // PreInvocation, PostInvocation and SessionStart share the
+            // injectSteps shape — the only context channel on those
+            // events. Decisions and overwrite have no channel; unwired
+            // events refuse outright.
+            HookEvent::SessionStart
+            | HookEvent::UserPromptSubmit
+            | HookEvent::PostAgentResponse => {
                 if matches!(
                     rsp.decision,
                     Decision::Approve | Decision::Defer | Decision::Forward
                 ) || !rsp.patch.is_empty()
-                    || (ev == HookEvent::UserPromptSubmit && rsp.decision == Decision::Block)
+                    || (matches!(ev, HookEvent::UserPromptSubmit | HookEvent::SessionStart)
+                        && rsp.decision == Decision::Block)
                 {
                     return Err(vec![format!(
                         "antigravity {ev:?} carries no channel for that intent"
@@ -308,6 +326,27 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                 return Err(vec![format!("antigravity does not wire {ev:?}")]);
             }
         },
+        "copilot" => {
+            // The flat bundle's response contract reads `additionalContext`
+            // at the top level — nesting it under `hookSpecificOutput`
+            // would produce a field the host never reads. The gate
+            // already confined this to the documented context events.
+            let mut o = Map::new();
+            if !contexts.is_empty() {
+                o.insert("additionalContext".into(), contexts.join("\n\n").into());
+            }
+            if rsp.decision != Decision::None
+                || !rsp.reasons.is_empty()
+                || !rsp.patch.is_empty()
+                || !rsp.followups.is_empty()
+                || !rsp.system.is_empty()
+            {
+                return Err(vec![format!(
+                    "copilot {ev:?} carries no channel for that intent"
+                )]);
+            }
+            Value::Object(o)
+        }
         _ => {
             let mut o = Map::new();
             // PermissionRequest reads its own channel —
@@ -521,7 +560,7 @@ mod tests {
         // SystemMessage is Partial on cursor — carried on the context
         // channel instead of being dropped (Theorem 4's recorded lowering).
         let r = rsp(|r| r.system.push("heads up".into()));
-        let out = emit("cursor", HookEvent::Stop, &r).unwrap();
+        let out = emit("cursor", HookEvent::SessionStart, &r).unwrap();
         assert_eq!(out["additional_context"], "[system] heads up");
     }
 
@@ -740,8 +779,14 @@ mod tests {
         );
         let err = emit("claude", HookEvent::SessionEnd, &r).unwrap_err();
         assert!(err[0].contains("unsupported"));
-        // Copilot documents the channel on sessionStart only.
-        emit("copilot", HookEvent::SessionStart, &r).unwrap();
+        // Copilot documents the channel on sessionStart/subagentStart —
+        // at the top level of the response, not nested under
+        // `hookSpecificOutput`.
+        let out = emit("copilot", HookEvent::SessionStart, &r).unwrap();
+        assert_eq!(out["additionalContext"], "remember this");
+        assert!(out.get("hookSpecificOutput").is_none());
+        let out = emit("copilot", HookEvent::SubagentStart, &r).unwrap();
+        assert_eq!(out["additionalContext"], "remember this");
         emit("copilot", HookEvent::SessionEnd, &r).unwrap_err();
     }
 
@@ -835,7 +880,17 @@ mod tests {
                     r.patch.insert("CommandLine".into(), json!("ls"));
                 }),
             ),
-            (HookEvent::SessionStart, Response::default()),
+            // SessionStart carries injectSteps but nothing else — a
+            // prompt-only PreToolUse folds context into `reason`, which
+            // the contract only accepts alongside a decision.
+            (
+                HookEvent::PreToolUse,
+                rsp(|r| r.contexts.push("note".into())),
+            ),
+            (
+                HookEvent::SessionStart,
+                rsp(|r| r.decision = Decision::Block),
+            ),
         ] {
             assert!(emit("antigravity", ev, &r).is_err());
         }

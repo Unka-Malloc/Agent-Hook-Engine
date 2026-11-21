@@ -230,8 +230,9 @@ NUL separator and percent-encodes the result (`s-<pct-encoded>`), so
 `ops/claude/receipt` lands as `s-ops%00claude%00receipt.json` and no two
 distinct triples can collide or exceed a filesystem component limit —
 overlong or ambiguous inputs take a digest-tagged form instead of a
-raw-name join. The state counters carry the same encoding
-(`lifecycle.<encoded>.seen` / `lifecycle.<encoded>.fired`).
+raw-name join. The state counters encode the set and binding name as separate
+components — `lifecycle.<enc-set>.<enc-binding>.seen`,
+`.fired` and `.last` (e.g. `lifecycle.s-ops.s-receipt.seen`).
 
 
 

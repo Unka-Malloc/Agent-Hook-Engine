@@ -2101,17 +2101,20 @@ mod tests {
 
     /// A child that exits immediately while a descendant keeps the inherited
     /// stdout pipe open — the shell `... &` shape a real hook can hit.
+    /// The descendant holds the pipe thirty seconds: a drain that is not
+    /// bounded by the budget fails the test by orders of magnitude, not
+    /// by a timing margin.
     fn background_pipe_argv() -> Vec<crate::model::ArgvItem> {
         #[cfg(unix)]
         {
-            vec!["/bin/sh".into(), "-c".into(), "sleep 2 & exit 0".into()]
+            vec!["/bin/sh".into(), "-c".into(), "sleep 30 & exit 0".into()]
         }
         #[cfg(windows)]
         {
             vec![
                 "cmd".into(),
                 "/C".into(),
-                "start /b ping -n 3 127.0.0.1 >NUL & exit 0".into(),
+                "start /b ping -n 31 127.0.0.1 >NUL & exit 0".into(),
             ]
         }
     }
@@ -2125,16 +2128,19 @@ mod tests {
         }]);
         let mut s = State::default();
         let started = Instant::now();
+        // The budget needs headroom over process setup — spawn latency
+        // eats into the same countdown, and a budget sized to the drain
+        // alone can expire inside the fold before the drain even begins.
         let r = run_program_with_deadline(
             &p.compile(),
             HookEvent::Stop,
             &json!({}),
             &mut s,
-            Some(Instant::now() + Duration::from_millis(200)),
+            Some(Instant::now() + Duration::from_millis(900)),
         );
         assert!(r.timed_out, "violations: {:?}", r.violations);
         assert!(
-            started.elapsed() < Duration::from_millis(1_500),
+            started.elapsed() < Duration::from_millis(4_000),
             "the stdout drain outlived the budget: {:?}",
             started.elapsed()
         );

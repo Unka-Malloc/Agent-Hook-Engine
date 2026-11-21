@@ -297,7 +297,7 @@ fn bundle_install_and_uninstall_cover_spec_artifacts() {
     let home = TempHome::new("bundle");
     let bindings = vec![binding(
         "on-turn",
-        HookEvent::Stop,
+        HookEvent::SessionStart,
         Reaction::Prompt {
             text: "turn ended".to_owned(),
         },
@@ -307,7 +307,7 @@ fn bundle_install_and_uninstall_cover_spec_artifacts() {
     let report = install_bundle(home.path(), &bundle).expect("installs");
     assert!(!report.reinstalled);
     assert!(home.exists(".ahe/lifecycle/s-kit%00cursor%00on-turn.json"));
-    assert!(home.read(".cursor/hooks.json").contains("\"stop\""));
+    assert!(home.read(".cursor/hooks.json").contains("\"sessionStart\""));
     assert!(home.exists(".ahe/bundles/kit.json"));
 
     // Reinstall is idempotent; uninstall removes hooks AND the spec files.
