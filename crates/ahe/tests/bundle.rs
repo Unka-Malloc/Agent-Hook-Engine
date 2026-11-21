@@ -3029,3 +3029,259 @@ fn a_conflicts_preview_reports_an_unresolved_journal_mark() {
         "{conflicts:?}"
     );
 }
+
+/// Whether this home's filesystem resolves a Unicode name fold — the
+/// KELVIN SIGN in `s\u{212a}ills` standing for `skills` — to the same
+/// entry. The alias gate only diverges from the exact-name read where
+/// the filesystem equates the spellings.
+#[cfg(unix)]
+fn folds_unicode_names(home: &TempHome) -> bool {
+    let kelvin = home.path().join("fold-probe-s\u{212a}ills.tmp");
+    fs::write(&kelvin, "x").unwrap();
+    let folds = home.path().join("fold-probe-skills.tmp").exists();
+    let _ = fs::remove_file(kelvin);
+    folds
+}
+
+#[test]
+#[cfg(unix)]
+fn a_unicode_aliased_ledger_still_claims_its_paths_for_peers() {
+    // The alias proof is filesystem entry identity, not ASCII case: a
+    // ledger renamed `skills.json` -> `s\u{212a}ills.json` (KELVIN
+    // SIGN) escapes ASCII-only case matching while the canonical path
+    // still resolves to the same entry. Its claims must reach every
+    // peer or an install passes over ownership it cannot see.
+    let home = TempHome::new("unicode-aliased-ledger");
+    if !folds_unicode_names(&home) {
+        return;
+    }
+    let mut manifest = bundle("skills", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/owned.json"),
+        content: "owned\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+    fs::rename(
+        home.path().join(".ahe/bundles/skills.json"),
+        home.path().join(".ahe/bundles/s\u{212a}ills.json"),
+    )
+    .unwrap();
+
+    let mut peer = bundle("second", &["codex"], vec![hook(HookEvent::Stop, "b.sh")]);
+    peer.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/owned.json"),
+        content: "peer\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    let owned = home.path().join("extras/owned.json");
+    let conflicts = bundle_conflicts(home.path(), &peer).expect("conflicts preview");
+    assert!(
+        conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::OwnedByBundle { path, owner }
+                if *path == owned && owner == "skills"
+        )),
+        "{conflicts:?}"
+    );
+    let error = install_bundle(home.path(), &peer)
+        .expect_err("a peer claiming the aliased record's paths refuses");
+    assert!(
+        matches!(error, InstallError::Conflicts(ref conflicts)
+        if conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::OwnedByBundle { owner, .. } if owner == "skills"
+        ))),
+        "{error}"
+    );
+    // The refused peer wrote nothing over `skills`' file.
+    assert_eq!(home.read("extras/owned.json"), "owned\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_unicode_aliased_pending_record_still_claims_its_paths_for_peers() {
+    // The pending scan shares the entry-identity alias proof: an
+    // interrupted install's journal renamed `skills.json` ->
+    // `s\u{212a}ills.json` still proves `skills`' marks, so a peer
+    // claiming the same path sees the owner instead of racing a
+    // rollback record it could not see.
+    let home = TempHome::new("unicode-aliased-pending-peer");
+    if !folds_unicode_names(&home) {
+        return;
+    }
+    let mut manifest = bundle("skills", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/owned.json"),
+        content: "owned\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+
+    // An interrupted attempt's journal — proven `written` marks —
+    // parked under a Unicode-aliased name, with no committed record
+    // left to speak for the path.
+    let committed = home.read(".ahe/bundles/skills.json");
+    fs::remove_file(home.path().join(".ahe/bundles/skills.json")).unwrap();
+    home.write_engine(".ahe/pending/skills.json", &committed);
+    fs::rename(
+        home.path().join(".ahe/pending/skills.json"),
+        home.path().join(".ahe/pending/s\u{212a}ills.json"),
+    )
+    .unwrap();
+
+    let mut peer = bundle("second", &["codex"], vec![hook(HookEvent::Stop, "b.sh")]);
+    peer.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/owned.json"),
+        content: "peer\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    let owned = home.path().join("extras/owned.json");
+    let conflicts = bundle_conflicts(home.path(), &peer).expect("conflicts preview");
+    assert!(
+        conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::OwnedByBundle { path, owner }
+                if *path == owned && owner == "skills"
+        )),
+        "{conflicts:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_aliased_artifact_path_still_conflicts_with_the_owner() {
+    // Ownership attaches to the destination a path resolves to, not
+    // its spelling: on a case-insensitive filesystem a peer's
+    // `extras/Owned.json` is the owner's `extras/owned.json`. A
+    // string-equal check would let the peer install identical bytes
+    // over the claim — preview clean, install accepted — then the
+    // owner's uninstall removes the file the peer depends on.
+    let home = TempHome::new("aliased-artifact-path");
+    if !case_insensitive(&home) {
+        return;
+    }
+    let mut manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/owned.json"),
+        content: "shared\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+
+    // Identical Create bytes are the bypass: the peer's plan matches
+    // the file it would overwrite, so only the destination's identity
+    // can still prove the collision.
+    let mut peer = bundle("second", &["codex"], vec![hook(HookEvent::Stop, "b.sh")]);
+    peer.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/Owned.json"),
+        content: "shared\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    let conflicts = bundle_conflicts(home.path(), &peer).expect("conflicts preview");
+    assert!(
+        conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::OwnedByBundle { owner, .. } if owner == "first"
+        )),
+        "{conflicts:?}"
+    );
+    let error = install_bundle(home.path(), &peer)
+        .expect_err("a peer claiming the owner's destination refuses");
+    assert!(
+        matches!(error, InstallError::Conflicts(ref conflicts)
+        if conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::OwnedByBundle { owner, .. } if owner == "first"
+        ))),
+        "{error}"
+    );
+
+    // The claim survives the owner's file disappearing: the record
+    // still names the destination its uninstall will remove, which on
+    // this filesystem is the peer's file.
+    fs::remove_file(home.path().join("extras/owned.json")).unwrap();
+    let conflicts = bundle_conflicts(home.path(), &peer).expect("conflicts preview");
+    assert!(
+        conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::OwnedByBundle { owner, .. } if owner == "first"
+        )),
+        "{conflicts:?}"
+    );
+
+    // The refused peer wrote nothing, and the owner's uninstall removes
+    // exactly its own destination — under either spelling the
+    // filesystem equates.
+    uninstall_bundle(home.path(), "first").expect("uninstall");
+    assert!(!home.exists("extras/owned.json"));
+    assert!(!home.exists("extras/Owned.json"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_resolvable_case_variant_still_fails_the_scan_closed() {
+    // The variant gate proves *whether* an entry can stand for a
+    // canonical record before its bytes may abort the scan — it never
+    // excuses a read failure at a path a canonical name still resolves
+    // to. On a case-insensitive filesystem `backup.json` reaches
+    // `backup.JSON`, so an unreadable entry there may be hiding the
+    // record and the scan fails closed.
+    let home = TempHome::new("resolvable-variant-fails-closed");
+    if !case_insensitive(&home) {
+        return;
+    }
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+    let variant = home.path().join(".ahe/bundles/backup.JSON");
+    fs::write(&variant, [0xffu8, 0xfe, 0x00]).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&variant, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let peer = bundle("second", &["codex"], vec![hook(HookEvent::Stop, "b.sh")]);
+    assert!(
+        bundle_conflicts(home.path(), &peer).is_err(),
+        "an unreadable record at a resolvable canonical path must not preview clean"
+    );
+    assert!(
+        install_bundle(home.path(), &peer).is_err(),
+        "an unreadable record at a resolvable canonical path must not install"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unrelated_case_variant_never_blocks_the_scan() {
+    // On a case-sensitive filesystem `backup.JSON` is nobody's
+    // canonical record — it cannot resolve from `backup.json` — so its
+    // unreadable bytes must not abort preview or install over records
+    // it does not alias: absent, or filed as a separate entry.
+    let home = TempHome::new("unrelated-case-variant");
+    if case_insensitive(&home) {
+        return;
+    }
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+    let variant = home.path().join(".ahe/bundles/backup.JSON");
+    fs::write(&variant, [0xffu8, 0xfe, 0x00]).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&variant, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let peer = bundle("second", &["codex"], vec![hook(HookEvent::Stop, "b.sh")]);
+    bundle_conflicts(home.path(), &peer)
+        .expect("an absent canonical name makes the variant nobody's record");
+    install_bundle(home.path(), &peer)
+        .expect("an absent canonical name makes the variant nobody's record");
+
+    // `backup.json` existing as a *separate* file keeps the variant
+    // unrelated the same way — the canonical name belongs to its own
+    // entry, not to `backup.JSON`.
+    fs::remove_file(home.path().join(".ahe/bundles/backup.JSON")).unwrap();
+    home.write(".ahe/bundles/backup.json", "not a ledger");
+    fs::write(&variant, [0xffu8, 0xfe, 0x00]).unwrap();
+    fs::set_permissions(&variant, fs::Permissions::from_mode(0o600)).unwrap();
+    bundle_conflicts(home.path(), &peer)
+        .expect("a distinct canonical entry keeps the variant unclaimable");
+    install_bundle(home.path(), &peer)
+        .expect("a distinct canonical entry keeps the variant unclaimable");
+}

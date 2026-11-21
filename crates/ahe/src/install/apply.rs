@@ -800,6 +800,33 @@ mod anchored {
         Ok(Some((meta, text)))
     }
 
+    /// `fstat` beneath `root` on a no-follow open — the filesystem entry
+    /// a name resolves to, without reading a byte of it. Alias checks ask
+    /// whether two spellings reach the same entry, which the metadata
+    /// answers directly whether the file reads or not.
+    pub(super) fn stat_beneath(root: &Path, relative: &Path) -> io::Result<Option<fs::Metadata>> {
+        let (parent, name) = split(relative)?;
+        let dir = match open_beneath(root, &parent, false) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                oflags::RDONLY | oflags::NOFOLLOW | oflags::NONBLOCK | oflags::CLOEXEC,
+                0,
+            )
+        };
+        let file = match from_fd(fd) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(file.metadata()?))
+    }
+
     /// Atomic anchored write: the exclusively-created temp file and the
     /// `renameat` target live in the same pinned directory — a planted
     /// symlink at either name is never followed, and a replaced ancestor
@@ -1027,6 +1054,36 @@ pub(crate) fn read_stat_confined(
     {
         Err(confinement_unavailable(relative))
     }
+}
+
+/// `fstat` under confinement — `NotFound` (of the file or any parent
+/// directory) maps to `None`. An alias gate asks which filesystem entry
+/// a name reaches; the answer must not depend on the file being
+/// readable, so this stats where `read_stat_confined` would read.
+pub(crate) fn stat_confined(root: &Path, relative: &Path) -> io::Result<Option<fs::Metadata>> {
+    #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+    {
+        anchored::stat_beneath(root, relative)
+    }
+    #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+    {
+        Err(confinement_unavailable(relative))
+    }
+}
+
+/// Whether two confined stat answers describe the same filesystem entry —
+/// the identity two spellings share when the filesystem equates their
+/// names: ASCII case, Unicode folds, normalization forms.
+#[cfg(unix)]
+pub(crate) fn same_entry(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// Confined stats exist only on unix — a comparison never runs elsewhere.
+#[cfg(not(unix))]
+pub(crate) fn same_entry(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+    false
 }
 
 /// `remove_dir` under confinement — the anchored `unlinkat(AT_REMOVEDIR)`

@@ -23,8 +23,8 @@
 use super::apply::{
     apply_plan_prepared, list_confined, mutated_but_unconfirmed, parse_document, prepare_targets,
     read_confined, read_stat_confined, remove_confined, remove_dir_confined, render_document,
-    sync_parent_confined, with_trailing_newline, write_confined, Applied, PreparedTarget,
-    WriteStage,
+    same_entry, stat_confined, sync_parent_confined, with_trailing_newline, write_confined,
+    Applied, PreparedTarget, WriteStage,
 };
 use super::{
     adapt, harnesses, scope_relative, Artifact, HookDecl, HookSurface, InstallationPlan,
@@ -343,6 +343,14 @@ fn conflicts_for(
             });
         }
     }
+    // Ownership attaches to the destination a path resolves to, not its
+    // spelling: on a filesystem that equates names the peer's
+    // `extras/Owned.json` *is* the owner's `extras/owned.json`, and a
+    // string-equal check would let it claim bytes the owner's uninstall
+    // removes. The probe answers whether the filesystem folds names at
+    // all — needed only when both spellings are absent and entry
+    // identity cannot speak.
+    let folds = (!ledgers.is_empty() || !pending.is_empty()) && filesystem_folds_case(root);
     for (index, artifact) in plan.artifacts.iter().enumerate() {
         let path = root.join(&artifact.path);
         let mut claimed = false;
@@ -352,11 +360,9 @@ fn conflicts_for(
             .chain(pending.iter().map(|ledger| (ledger, false)))
             .filter(|(ledger, _)| ledger.name != bundle.name)
         {
-            let Some(recorded) = ledger
-                .artifacts
-                .iter()
-                .find(|recorded| recorded.path == artifact.path.to_string_lossy())
-            else {
+            let Some(recorded) = ledger.artifacts.iter().find(|recorded| {
+                destinations_collide(root, Path::new(&recorded.path), &artifact.path, folds)
+            }) else {
                 continue;
             };
             // A pending journal claims what reconcile proved it wrote —
@@ -420,6 +426,62 @@ fn conflicts_for(
         }
     }
     conflicts
+}
+
+/// Whether `recorded` and `planned` name the same filesystem destination
+/// beneath `root` — ownership compares the entry each path reaches, not
+/// its spelling: on a filesystem that equates names a peer's
+/// `extras/Owned.json` is the owner's `extras/owned.json`, and a
+/// string-equal check lets it claim bytes the owner's uninstall removes.
+/// A path that resolves answers by entry identity; when only one
+/// resolves the names are different destinations on this filesystem —
+/// an alias would have resolved both. When both are absent — an owner
+/// whose file is gone still claims the destination its record names —
+/// the filesystem's name equivalence decides. An unanswered stat cannot
+/// prove the paths distinct, so it holds the claim.
+fn destinations_collide(root: &Path, recorded: &Path, planned: &Path, folds: bool) -> bool {
+    if recorded == planned {
+        return true;
+    }
+    match (stat_confined(root, recorded), stat_confined(root, planned)) {
+        (Ok(Some(a)), Ok(Some(b))) => same_entry(&a, &b),
+        (Ok(None), Ok(None)) => folds && folded_equal(recorded, planned),
+        (Ok(Some(_)), Ok(None)) | (Ok(None), Ok(Some(_))) => false,
+        _ => true,
+    }
+}
+
+/// Name equivalence under the filesystem's fold — the answer when
+/// neither spelling resolves to an entry yet. The probe decides
+/// *whether* the filesystem folds; Unicode lowercase is the fold its
+/// case-insensitive comparison applies.
+fn folded_equal(a: &Path, b: &Path) -> bool {
+    let fold = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    fold(a) == fold(b)
+}
+
+/// Whether the filesystem beneath `root` equates case spellings of one
+/// name — the probe the destination check needs when both paths are
+/// absent and identity cannot answer. `.ahe` exists whenever a record
+/// can speak, and its folded spelling resolving to the same entry
+/// proves the filesystem folds names. A probe that cannot answer is
+/// answered for the folding side: distinct names on a truly sensitive
+/// filesystem only lose a report, while folded spellings of one
+/// destination must never slip a conflict.
+fn filesystem_folds_case(root: &Path) -> bool {
+    let engine = Path::new(super::ENGINE_NAMESPACE);
+    let folded = PathBuf::from(engine.to_string_lossy().to_uppercase());
+    match (stat_confined(root, engine), stat_confined(root, &folded)) {
+        (Ok(Some(real)), Ok(Some(alias))) => same_entry(&real, &alias),
+        // The folded spelling resolved to nothing — the filesystem
+        // keeps case-variant names distinct.
+        (Ok(Some(_)), Ok(None)) => false,
+        _ => true,
+    }
 }
 
 /// Whether two JsonMerge writes claim the same effective slot. The merge
@@ -967,6 +1029,21 @@ fn load_records_resolved(root: &Path, dir: &str) -> io::Result<Vec<(Ledger, bool
         if !extension.eq_ignore_ascii_case("json") {
             continue;
         }
+        // A case-variant extension is never itself the canonical name —
+        // the entry only speaks when a canonical record path can still
+        // resolve to it. Establish that *before* the read: an unrelated
+        // `backup.JSON` on a case-sensitive filesystem resolves from no
+        // canonical name, so its unreadable bytes must not abort the
+        // scan; on a filesystem that equates the names the canonical
+        // path reaches the entry, and a read failure there fails closed.
+        if extension != "json" {
+            let Some(stem) = relative.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if !entry_resolves_at(root, dir, entry, &format!("{stem}.json"))? {
+                continue;
+            }
+        }
         let LedgerRead::Trusted(text) = read_ledger_record(root, &relative)? else {
             continue;
         };
@@ -978,11 +1055,10 @@ fn load_records_resolved(root: &Path, dir: &str) -> io::Result<Vec<(Ledger, bool
                 ledger = parse_ledger(&text, stem).ok();
             }
         }
-        // A case-only rename on a case-insensitive filesystem hides a
-        // proven record from the exact interpretation while the
-        // canonical path still resolves to it — the alias then speaks
-        // for every bundle, the same standing the same-name direct read
-        // already has.
+        // A rename the exact interpretation misses can still hide a
+        // proven record while the canonical path resolves to this
+        // entry — the alias then speaks for every bundle, the same
+        // standing the same-name direct read already has.
         if ledger.is_none() {
             ledger = case_alias_record(root, dir, entry, &names, &text)?;
         }
@@ -1002,17 +1078,36 @@ struct NameProbe {
     name: String,
 }
 
-/// Whether a scan entry that is only a case-variant of `<name>.json`
-/// proves the record filed under `name`. A case-only rename on a
-/// case-insensitive filesystem (`first.json` → `first.JSON`) drops the
-/// record from the exact `.json` interpretation while the canonical
-/// path still resolves to it — and the same-name direct read recovers
-/// it only for `first` itself. Every other bundle needs the alias in
-/// this scan or a peer can pass preview and install over ownership it
-/// records, then lose its files when `first` uninstalls. The canonical
-/// path must resolve to the alias's own bytes: on a case-sensitive
-/// filesystem `first.JSON` is a distinct file from `first.json` — the
-/// canonical-path check — and claims nothing for `first`.
+/// Whether the canonical record path `<dir>/<canonical>` resolves to the
+/// same filesystem entry as the scan entry `<dir>/<entry>` — the
+/// confined alias proof. Whatever spelling the listing keeps, the
+/// filesystem decides which names reach it: ASCII case (`first.JSON`
+/// for `first.json`) or Unicode folds (`s\u{212a}ills.json` for
+/// `skills.json`). `false` when either side does not resolve or they
+/// resolve to different entries; stat failures fail closed rather than
+/// dropping a claimant the scan could not rule out.
+fn entry_resolves_at(root: &Path, dir: &str, entry: &str, canonical: &str) -> io::Result<bool> {
+    let Some(alias) = stat_confined(root, &Path::new(dir).join(canonical))? else {
+        return Ok(false);
+    };
+    let Some(meta) = stat_confined(root, &Path::new(dir).join(entry))? else {
+        return Ok(false);
+    };
+    Ok(same_entry(&meta, &alias))
+}
+
+/// Whether a scan entry the exact interpretation could not place is a
+/// filesystem alias of `<name>.json` — the canonical record path
+/// resolving to this same entry. A rename the `.json` filter misses can
+/// still hide a proven record: a case-only rename on a case-insensitive
+/// filesystem (`first.json` → `first.JSON`), or a Unicode fold like
+/// `s\u{212a}ills.json` standing for `skills.json`. The same-name
+/// direct read recovers it only for `name` itself; every other bundle
+/// needs the alias in this scan or a peer can pass preview and install
+/// over ownership it records, then lose its files when `name`
+/// uninstalls. Entry identity, not name spelling, is the proof: on a
+/// filesystem that keeps the names distinct, the canonical path is
+/// missing or a different file and the entry claims nothing for `name`.
 fn case_alias_record(
     root: &Path,
     dir: &str,
@@ -1021,32 +1116,24 @@ fn case_alias_record(
     text: &str,
 ) -> io::Result<Option<Ledger>> {
     // The declared identity decides which canonical name the alias
-    // stands for — a record that cannot name itself proves nothing.
-    let probe: NameProbe = match serde_json::from_str(text) {
-        Ok(probe) => probe,
-        Err(_) => return Ok(None),
+    // stands for — a record that cannot name itself, or names what no
+    // bundle could be called, proves nothing.
+    let probe: NameProbe = match serde_json::from_str::<NameProbe>(text) {
+        Ok(probe) if valid_name(&probe.name) => probe,
+        _ => return Ok(None),
     };
     let canonical = format!("{}.json", probe.name);
-    // The entry must itself be the canonical name under another case —
-    // a record filed under a different name is foreign, not an alias.
-    if !entry.eq_ignore_ascii_case(&canonical) {
-        return Ok(None);
-    }
     // An exact canonical entry in the same listing owns the record —
-    // a case-sensitive filesystem can hold `first.json` next to
-    // `first.JSON`, and only the exact name is `first`'s record there.
+    // a filesystem that keeps both spellings gives the name to the
+    // exact file, and only it is `name`'s record there.
     if names.iter().any(|listed| listed == &canonical) {
         return Ok(None);
     }
-    // The canonical path must resolve to these same bytes. On a
-    // case-insensitive filesystem the alias is the only entry the name
-    // can mean; on a case-sensitive one the path is missing or a
-    // different file and the alias claims nothing.
-    let LedgerRead::Trusted(resolved) = read_ledger_record(root, &Path::new(dir).join(&canonical))?
-    else {
-        return Ok(None);
-    };
-    if resolved != text {
+    // The canonical path must resolve to this same entry. The bytes
+    // were already read through the entry's own name and passed
+    // custody, so an identity match means the canonical path reaches
+    // that same proven content — no second read could weaken it.
+    if !entry_resolves_at(root, dir, entry, &canonical)? {
         return Ok(None);
     }
     Ok(parse_ledger(text, &probe.name).ok())
