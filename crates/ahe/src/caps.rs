@@ -17,6 +17,14 @@ pub struct HarnessCaps {
     pub family: &'static str,
     pub events: &'static [(HookEvent, Support)],
     pub actions: &'static [(ActionKind, Support)],
+    /// Events whose native contract reads a returned allow/deny verdict
+    /// through their own decision object — outside the family's generic
+    /// `decision` slot, so the harness-wide action table cannot express
+    /// them. `Supported` records a documented verdict channel;
+    /// `Unsupported` records an event that exists but is observation-only
+    /// — a verdict emitted for it would claim a ruling the host never
+    /// applies. An absent event means unprobed: refuse, never guess.
+    pub verdict_events: &'static [(HookEvent, Support)],
     /// Wire-name overrides where a host's event spelling diverges from the
     /// family's default (e.g. Devin's `PostCompaction` vs Claude's
     /// `PostCompact`).
@@ -52,6 +60,18 @@ impl HarnessCaps {
             .map(|(_, name)| *name)
             .unwrap_or_else(|| ev.pascal_name())
     }
+
+    /// The event-specific verdict channel's support — `Supported` when a
+    /// documented decision object exists for this event,
+    /// `Unsupported` when the event is observation-only, `Unknown` when
+    /// no entry was probed and the generic `decision` slot applies.
+    pub fn verdict_support(&self, ev: HookEvent) -> Support {
+        self.verdict_events
+            .iter()
+            .find(|(e, _)| *e == ev)
+            .map(|(_, s)| *s)
+            .unwrap_or(Support::Unknown)
+    }
 }
 
 /// Every harness name [`capabilities`] answers for. Freshness checks use this
@@ -68,6 +88,13 @@ pub const HARNESSES: &[&str] = &[
     "dsh",
     "commandcode",
 ];
+
+/// The documented PermissionRequest verdict channel —
+/// `hookSpecificOutput.decision.behavior` {allow, deny} — on the hosts
+/// whose hook spec spells it out (claude's settings contract, codex's
+/// schema). A harness absent from this table lowers PermissionRequest
+/// through its generic `decision` slot.
+const PERMISSION_REQUEST_VERDICT: &[(HookEvent, Support)] = &[(HookEvent::PermissionRequest, S)];
 
 // Devin: official lifecycle docs list eight events.
 const DEVIN_EVENTS: &[(HookEvent, Support)] = &[
@@ -289,6 +316,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             family: "generic",
             events: DEVIN_EVENTS,
             actions: DEVIN_ACTIONS,
+            verdict_events: &[],
             // Devin's wire name for post_compaction is PostCompaction, not
             // the family default PostCompact.
             event_names: &[(HookEvent::PostCompaction, "PostCompaction")],
@@ -299,6 +327,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             family: "generic",
             events: CLAUDE_EVENTS,
             actions: CLAUDE_ACTIONS,
+            verdict_events: PERMISSION_REQUEST_VERDICT,
             event_names: &[],
             payload_fields: &["transcript_path", "stop_hook_active"],
             scope: ScopeCaps { tool: S, args: S },
@@ -307,6 +336,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             family: "generic",
             events: CODEX_EVENTS,
             actions: CODEX_ACTIONS,
+            verdict_events: PERMISSION_REQUEST_VERDICT,
             event_names: &[],
             payload_fields: &["source"],
             scope: ScopeCaps { tool: S, args: S },
@@ -315,6 +345,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             family: "cursor",
             events: CURSOR_EVENTS,
             actions: CURSOR_ACTIONS,
+            verdict_events: &[],
             event_names: &[],
             payload_fields: &[],
             scope: ScopeCaps { tool: S, args: S },
@@ -323,6 +354,10 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             family: "generic",
             events: KIMI_EVENTS,
             actions: KIMI_ACTIONS,
+            // Kimi's PermissionRequest is observation-only — it documents
+            // no decision object, so a verdict emitted for it claims a
+            // ruling the host never applies.
+            verdict_events: &[(HookEvent::PermissionRequest, X)],
             event_names: &[],
             payload_fields: &[],
             scope: ScopeCaps { tool: S, args: S },
@@ -331,6 +366,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             family: "generic",
             events: OPENCODE_EVENTS,
             actions: OPENCODE_ACTIONS,
+            verdict_events: &[],
             event_names: &[],
             // Plugin tool-event payloads are unprobed, so both scope
             // dimensions stay Unknown rather than guessed.
@@ -341,6 +377,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             family: "antigravity",
             events: ANTIGRAVITY_EVENTS,
             actions: ANTIGRAVITY_ACTIONS,
+            verdict_events: &[],
             event_names: &[],
             payload_fields: &["invocationNum", "artifactDirectoryPath"],
             scope: ScopeCaps { tool: S, args: S },
@@ -349,6 +386,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             family: "generic",
             events: NO_SURFACE_EVENTS,
             actions: &[],
+            verdict_events: &[],
             event_names: &[],
             payload_fields: &[],
             // No hook surface at all: the capability declaration says so
@@ -359,6 +397,7 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             family: "generic",
             events: COMMAND_CODE_EVENTS,
             actions: &[],
+            verdict_events: &[],
             event_names: &[],
             payload_fields: &[],
             // PreToolUse fires but the payload's tool_name/argument shape

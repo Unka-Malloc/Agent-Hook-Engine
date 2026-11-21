@@ -681,11 +681,26 @@ fn claim_token(
     }
     match options.open(&path) {
         Ok(mut file) => {
-            if let Some(proof) = proof {
-                let _ = file.write_all(proof.as_bytes());
-                let _ = file.write_all(b"\n");
+            // The claim exists only once its proof and identity reach
+            // the file: a write failure leaves a token that looks
+            // claimed but carries nothing a release or confirmation can
+            // attribute — and the reaction would dispatch without the
+            // custody the token is meant to prove. Remove the partial
+            // claim while the session lock still serializes this
+            // directory, then fail the delivery through the unclaimable
+            // path instead of reporting a phantom hold.
+            let written = match proof {
+                Some(proof) => file
+                    .write_all(proof.as_bytes())
+                    .and_then(|()| file.write_all(b"\n"))
+                    .and_then(|()| file.write_all(identity.as_bytes())),
+                None => file.write_all(identity.as_bytes()),
+            };
+            if let Err(e) = written {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
             }
-            let _ = file.write_all(identity.as_bytes());
             Ok(Claim::Claimed(path))
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1612,6 +1627,9 @@ fn bound_contract(intent: HookIntent, contract: &mut Value) {
         for key in [
             "permissionDecision",
             "permissionDecisionReason",
+            // The nested PermissionRequest verdict object — a Notify
+            // binding must not smuggle an allow/deny through it either.
+            "decision",
             "resume",
             "validator",
             "forwards",
@@ -1692,12 +1710,32 @@ fn establishes_decision(harness: &str, event: HookEvent, contract: &Value) -> bo
         },
         _ => {
             if event == HookEvent::PermissionRequest {
-                return permission_request_decision(contract).is_some_and(|d| {
-                    matches!(
-                        d.get("behavior").and_then(Value::as_str),
-                        Some("allow" | "deny")
-                    )
-                });
+                // The event's own verdict channel exists only where the
+                // matrix records it: a `behavior` member on a host
+                // without the channel — or on an observation-only event
+                // like kimi's — establishes nothing the host applies.
+                // An absent entry means the host lowers PermissionRequest
+                // onto its generic `decision` slot, checked below.
+                return match crate::caps::capabilities(harness)
+                    .map(|c| c.verdict_support(event.into()))
+                    .unwrap_or(crate::Support::Unknown)
+                {
+                    crate::Support::Supported => {
+                        permission_request_decision(contract).is_some_and(|d| {
+                            matches!(
+                                d.get("behavior").and_then(Value::as_str),
+                                Some("allow" | "deny")
+                            )
+                        })
+                    }
+                    crate::Support::Unsupported => false,
+                    _ => {
+                        matches!(
+                            map.get("decision").and_then(Value::as_str),
+                            Some("block" | "deny" | "approve" | "allow" | "defer" | "ask")
+                        ) || map.get("continue").is_some_and(Value::is_boolean)
+                    }
+                };
             }
             matches!(
                 map.get("decision").and_then(Value::as_str),
@@ -1752,10 +1790,25 @@ fn contract_denies(harness: &str, event: HookEvent, contract: &Value) -> bool {
         },
         _ => {
             if event == HookEvent::PermissionRequest {
-                return permission_request_decision(contract)
-                    .and_then(|d| d.get("behavior"))
-                    .and_then(Value::as_str)
-                    == Some("deny");
+                // Same channel boundary as `establishes_decision`: a
+                // `behavior: deny` on a host that never reads it cannot
+                // be counted as a delivered veto.
+                return match crate::caps::capabilities(harness)
+                    .map(|c| c.verdict_support(event.into()))
+                    .unwrap_or(crate::Support::Unknown)
+                {
+                    crate::Support::Supported => {
+                        permission_request_decision(contract)
+                            .and_then(|d| d.get("behavior"))
+                            .and_then(Value::as_str)
+                            == Some("deny")
+                    }
+                    crate::Support::Unsupported => false,
+                    _ => {
+                        matches!(top, Some("block") | Some("deny"))
+                            || map.get("continue") == Some(&Value::Bool(false))
+                    }
+                };
             }
             matches!(top, Some("block") | Some("deny"))
                 || map.get("continue") == Some(&Value::Bool(false))
@@ -3028,7 +3081,7 @@ mod tests {
                 "watch",
                 HookEvent::Stop,
                 Reaction::Command {
-                    command: "printf '%s' '{\"decision\":\"block\",\"continue\":false,\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"additionalContext\":\"note\"}}'"
+                    command: "printf '%s' '{\"decision\":\"block\",\"continue\":false,\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"decision\":{\"behavior\":\"allow\"},\"additionalContext\":\"note\"}}'"
                         .to_owned(),
                 },
             ),
@@ -3040,6 +3093,9 @@ mod tests {
             .as_object()
             .expect("hso");
         assert!(hso.get("permissionDecision").is_none());
+        // The nested PermissionRequest verdict object goes too — a
+        // Notify binding may not smuggle an allow/deny through it.
+        assert!(hso.get("decision").is_none());
         assert_eq!(
             hso.get("additionalContext").and_then(Value::as_str),
             Some("note")

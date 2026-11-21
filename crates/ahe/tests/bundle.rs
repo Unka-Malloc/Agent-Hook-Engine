@@ -438,7 +438,15 @@ fn uninstall_removes_every_file_the_bundle_created() {
     assert!(!home.exists(".codex/hooks.json"));
     assert!(!home.exists(".grok/hooks/a4aa.json"));
     assert!(!home.exists(".ahe"));
-    assert!(home.tree().is_empty(), "{:?}", home.tree());
+    // The persistent `.ahe-lock` anchor stays by design — deleting the
+    // lockfile would reopen the stale-inode handoff race it exists to
+    // close.
+    let residue: Vec<_> = home
+        .tree()
+        .into_keys()
+        .filter(|path| !path.starts_with(".ahe-lock/"))
+        .collect();
+    assert!(residue.is_empty(), "{residue:?}");
 }
 
 #[test]
@@ -490,7 +498,15 @@ fn install_then_uninstall_leaves_the_whole_tree_identical() {
     install_bundle(home.path(), &bundle).expect("install");
     assert_ne!(home.tree(), before, "install changed nothing?");
     uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
-    assert_eq!(home.tree(), before, "uninstall left residue");
+    // `.ahe-lock/install` is a persistent serialization anchor, not
+    // install residue — the tree is identical apart from the lock
+    // namespace the install path now owns.
+    let after: BTreeMap<_, _> = home
+        .tree()
+        .into_iter()
+        .filter(|(path, _)| !path.starts_with(".ahe-lock/"))
+        .collect();
+    assert_eq!(after, before, "uninstall left residue");
 }
 
 #[test]
@@ -906,6 +922,46 @@ fn an_interrupted_install_resumes_from_the_pending_record() {
         home.read(".claude/settings.json"),
         "{\n  \"hooks\": {}\n}\n"
     );
+}
+
+#[test]
+fn a_resumed_install_restores_the_baseline_the_retry_observed() {
+    let home = TempHome::new("resume-baseline");
+    home.write(".claude/settings.json", "{\n  \"hooks\": {}\n}\n");
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+
+    // Simulate the crash the ledger is parked for: the first attempt
+    // recorded its pre-install original but never applied. `applied:
+    // null` reads as unprovable — exactly what a parked-before-write
+    // record carries.
+    let committed = home.path().join(".ahe/bundles/a4aa-core.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    record["artifacts"][0]["applied"] = serde_json::Value::Null;
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    let pending = home.path().join(".ahe/pending/a4aa-core.json");
+    // Rename keeps the engine-owned mode; overwriting in place then
+    // preserves the custody check pending records answer to.
+    fs::rename(&committed, &pending).unwrap();
+    fs::write(&pending, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    // Between the park and the retry the user edits the document — the
+    // attempt that recorded `original` never wrote it, so these bytes
+    // are the real pre-write baseline.
+    let user_doc = "{\n  \"theme\": \"dark\",\n  \"hooks\": {}\n}\n";
+    home.write(".claude/settings.json", user_doc);
+
+    install_bundle(home.path(), &bundle).expect("resume");
+    assert!(home.read(".claude/settings.json").contains("a.sh"));
+    // Uninstall restores the baseline the retry observed — the user's
+    // intervening edit survives, the stale parked original does not
+    // erase it.
+    uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert_eq!(home.read(".claude/settings.json"), user_doc);
 }
 
 #[test]

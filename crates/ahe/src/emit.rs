@@ -84,17 +84,37 @@ pub fn rewrite_target(harness: &str, ev: HookEvent) -> Option<&'static str> {
 pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<String>> {
     let caps =
         caps::capabilities(harness).ok_or_else(|| vec![format!("unknown harness {harness}")])?;
-    let mut refused = Vec::new();
-    for k in used_kinds(rsp) {
-        match caps
-            .actions
+    let action_support = |k: ActionKind| {
+        caps.actions
             .iter()
             .find(|(kind, _)| kind == &k)
             .map(|(_, s)| *s)
-        {
-            Some(Support::Supported) | Some(Support::Partial) => {}
-            Some(Support::Unsupported) => refused.push(format!("{k:?} unsupported on {harness}")),
-            Some(Support::Unknown) | None => {
+            .unwrap_or(Support::Unknown)
+    };
+    let mut refused = Vec::new();
+    for k in used_kinds(rsp) {
+        // A delivered allow/deny rides the event's own decision object
+        // where one is documented (PermissionRequest's
+        // `hookSpecificOutput.decision.behavior` on claude and codex) —
+        // the harness-wide action table cannot express that channel:
+        // codex marks Approve unprobed there although the event's schema
+        // spells it, and kimi's PermissionRequest is observation-only so
+        // a verdict emitted for it would claim a ruling the host never
+        // applies. An explicit verdict_events verdict overrides the
+        // action table; an absent entry falls back to the generic
+        // `decision` slot the action table describes.
+        let support = if matches!(k, ActionKind::Block | ActionKind::Approve) {
+            match caps.verdict_support(ev) {
+                Support::Unknown => action_support(k),
+                specific => specific,
+            }
+        } else {
+            action_support(k)
+        };
+        match support {
+            Support::Supported | Support::Partial => {}
+            Support::Unsupported => refused.push(format!("{k:?} unsupported on {harness}")),
+            Support::Unknown => {
                 refused.push(format!("{k:?} unprobed on {harness} — refusing to emit"))
             }
         }
@@ -277,15 +297,19 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
         _ => {
             let mut o = Map::new();
             // PermissionRequest reads its own channel —
-            // `hookSpecificOutput.decision.behavior` {allow, deny}; the
-            // event ignores both the top-level `decision` member and the
+            // `hookSpecificOutput.decision.behavior` {allow, deny} — only
+            // where the matrix records that channel: the event ignores
+            // both the top-level `decision` member and the
             // `permissionDecision` slot other permission-shaped events
-            // consult. A ruling the event cannot spell refuses rather
-            // than emitting an unread verdict.
+            // consult. A host without the channel lowers the verdict
+            // onto its generic `decision` slot like any other event, and
+            // a ruling an observation-only event cannot spell was
+            // already refused by the gate above.
+            let verdict_channel = caps.verdict_support(ev) == Support::Supported;
             let mut behavior: Option<&'static str> = None;
             match rsp.decision {
                 Decision::Block => {
-                    if ev == HookEvent::PermissionRequest {
+                    if ev == HookEvent::PermissionRequest && verdict_channel {
                         behavior = Some("deny");
                     } else {
                         o.insert("decision".into(), "block".into());
@@ -295,7 +319,7 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                     }
                 }
                 Decision::Approve => {
-                    if ev == HookEvent::PermissionRequest {
+                    if ev == HookEvent::PermissionRequest && verdict_channel {
                         behavior = Some("allow");
                     } else {
                         o.insert("decision".into(), "approve".into());
@@ -686,6 +710,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn permission_request_verdicts_follow_the_events_own_channel() {
+        // Codex's PermissionRequest schema documents
+        // `hookSpecificOutput.decision.behavior` {allow, deny} — the
+        // harness-wide Approve cell is unprobed only because that
+        // channel is per-event, and verdict_events carries it.
+        let allow = emit(
+            "codex",
+            HookEvent::PermissionRequest,
+            &rsp(|r| r.decision = Decision::Approve),
+        )
+        .unwrap();
+        assert_eq!(allow["hookSpecificOutput"]["decision"]["behavior"], "allow");
+        let deny = emit(
+            "codex",
+            HookEvent::PermissionRequest,
+            &rsp(|r| r.decision = Decision::Block),
+        )
+        .unwrap();
+        assert_eq!(deny["hookSpecificOutput"]["decision"]["behavior"], "deny");
+
+        // Kimi's PermissionRequest is observation-only — a verdict
+        // emitted for it would report a ruling the host never applies.
+        for r in [
+            rsp(|r| r.decision = Decision::Block),
+            rsp(|r| r.decision = Decision::Approve),
+        ] {
+            assert!(
+                emit("kimi", HookEvent::PermissionRequest, &r).is_err(),
+                "kimi must refuse {:?} on PermissionRequest",
+                r.decision
+            );
+        }
+        // Observation itself is unaffected — an abstention emits.
+        assert!(emit("kimi", HookEvent::PermissionRequest, &Response::default()).is_ok());
+
+        // A host without the channel lowers onto its generic decision
+        // slot — devin's documented `decision: block/approve` contract,
+        // not a copied claude spelling.
+        let out = emit(
+            "devin",
+            HookEvent::PermissionRequest,
+            &rsp(|r| r.decision = Decision::Block),
+        )
+        .unwrap();
+        assert_eq!(out["decision"], "block");
+        assert!(out["hookSpecificOutput"].get("decision").is_none());
     }
 
     #[test]

@@ -1001,6 +1001,14 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                             original.as_deref(),
                             doc.as_ref(),
                         );
+                        // The parked attempt's recorded original is stale
+                        // once a retry proved *it* wrote the file: bytes
+                        // merged between the attempts (a user's edit)
+                        // belong to the retry's baseline, and restoring
+                        // the parked original would erase them. The
+                        // pre-write state this attempt observed is the
+                        // effective original uninstall restores.
+                        artifact.original = original.clone();
                     }
                 }
                 Some(AppliedOwnership::Written)
@@ -1089,14 +1097,14 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
     }
 }
 
-/// Release the install-root lock and clean the lockfile it held — the
-/// last act of a committed mutation: unlinking while still holding is
-/// the dotlock release order, so the file is gone the moment the next
-/// contender's open lands. The lock directory goes only when nothing
-/// else lives in it — a shared state root may hold session locks there.
-fn release_install_lock(root: &Path, lock: crate::eval::StateLock) {
-    let _ = std::fs::remove_file(root.join(".ahe-lock").join("install"));
-    let _ = std::fs::remove_dir(root.join(".ahe-lock"));
+/// Release the install-root lock — by closing the descriptor, never by
+/// unlinking the lockfile. A contender that opened the file while we
+/// held it waits on our inode's flock; deleting the file would let that
+/// waiter acquire the stale inode while a new opener locks a fresh one,
+/// and two processes would serialize on different inodes at once. The
+/// persistent `.ahe-lock/install` file is the handoff anchor: it stays
+/// put so every contender's open resolves to the same lock.
+fn release_install_lock(_root: &Path, lock: crate::eval::StateLock) {
     drop(lock);
 }
 

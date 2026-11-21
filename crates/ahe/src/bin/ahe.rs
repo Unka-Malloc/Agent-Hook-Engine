@@ -298,6 +298,7 @@ mod staged {
         pub const CREAT: i32 = 0x0200;
         pub const EXCL: i32 = 0x0800;
         pub const NOFOLLOW: i32 = 0x0100;
+        pub const NONBLOCK: i32 = 0x0004;
         pub const CLOEXEC: i32 = 0x0100_0000;
     }
 
@@ -308,6 +309,7 @@ mod staged {
         pub const CREAT: i32 = 0o100;
         pub const EXCL: i32 = 0o200;
         pub const NOFOLLOW: i32 = 0o400000;
+        pub const NONBLOCK: i32 = 0o4000;
         pub const CLOEXEC: i32 = 0o2000000;
     }
 
@@ -318,6 +320,7 @@ mod staged {
         pub const CREAT: i32 = 0x0200;
         pub const EXCL: i32 = 0x0800;
         pub const NOFOLLOW: i32 = 0x0100;
+        pub const NONBLOCK: i32 = 0x0004;
         pub const CLOEXEC: i32 = 0x0100_0000;
     }
 
@@ -327,8 +330,12 @@ mod staged {
     }
 
     /// The destination's existing mode, read through the same dirfd —
-    /// a restrictive file keeps it across the rename. Missing or
-    /// unreadable targets stage at the default owner-only mode.
+    /// a restrictive file keeps its owner bits across the rename. The
+    /// open is nonblocking on purpose: a FIFO or device destination
+    /// must not make verdict publication wait on a peer that may never
+    /// come — O_RDONLY|O_NONBLOCK answers immediately and the metadata
+    /// is all this lookup needs. Missing or unreadable targets stage
+    /// at the default owner-only mode.
     fn dest_mode(dir: &fs::File, name: &OsStr) -> u32 {
         let Ok(name) = c_name(name) else {
             return 0o600;
@@ -337,7 +344,7 @@ mod staged {
             openat(
                 dir.as_raw_fd(),
                 name.as_ptr(),
-                oflags::RDONLY | oflags::NOFOLLOW | oflags::CLOEXEC,
+                oflags::RDONLY | oflags::NOFOLLOW | oflags::NONBLOCK | oflags::CLOEXEC,
             )
         };
         if fd < 0 {
@@ -355,9 +362,10 @@ mod staged {
     /// write the verdict and return the staged name.
     pub fn create(dir: &fs::File, name: &OsStr, text: &str) -> io::Result<OsString> {
         use std::os::unix::fs::PermissionsExt;
-        // Owner-only by default; retain an even more restrictive mode
-        // the destination already has.
-        let mode = dest_mode(dir, name).min(0o600);
+        // Owner read/write at most — the destination's group and other
+        // bits are never inherited: a published verdict keeps only the
+        // owner's own r/w, whatever a permissive predecessor carried.
+        let mode = dest_mode(dir, name) & 0o600;
         for n in 0..64u32 {
             let tmp = format!(
                 "{}.ahe-tmp.{}.{}",
