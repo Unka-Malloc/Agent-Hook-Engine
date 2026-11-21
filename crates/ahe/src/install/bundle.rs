@@ -181,6 +181,12 @@ pub enum BundleConflict {
     /// over it would replace the only rollback baseline with bytes the
     /// bundle itself wrote. The install refuses.
     UntrustedLedger { path: PathBuf, message: String },
+    /// This bundle's own pending journal still carries a mid-attempt
+    /// mark no reconcile could settle — a target that will not read, or
+    /// a revert whose directory entry could not be confirmed. The
+    /// install refuses on the same evidence, so the preview reports the
+    /// journal and the blocked target instead of clearing the plan.
+    PendingJournal { path: PathBuf, target: PathBuf },
 }
 
 impl fmt::Display for BundleConflict {
@@ -215,6 +221,12 @@ impl fmt::Display for BundleConflict {
                     path.display()
                 )
             }
+            BundleConflict::PendingJournal { path, target } => write!(
+                f,
+                "pending bundle journal {} holds unresolved evidence for {} — retry once the target reads",
+                path.display(),
+                target.display()
+            ),
         }
     }
 }
@@ -263,6 +275,24 @@ pub fn bundle_conflicts(root: &Path, bundle: &Bundle) -> Result<Vec<BundleConfli
     }
     let states = prepare_targets(root, &plan);
     let mut conflicts = conflicts_for(root, bundle, &plan, &ledgers, &pending, &states);
+    // A mark the same-name journal still cannot settle refuses the
+    // install with `InstallError::Pending` — a preview that stayed
+    // silent would clear a matching plan against evidence the install
+    // refuses on. Report the journal and the blocked target the same
+    // check names there.
+    if let Some(blocked) = pending
+        .iter()
+        .find(|record| record.name == bundle.name)
+        .and_then(unresolved_mark)
+    {
+        conflicts.insert(
+            0,
+            BundleConflict::PendingJournal {
+                path: root.join(pending_relative(&bundle.name)),
+                target: PathBuf::from(&blocked.path),
+            },
+        );
+    }
     if let Some(message) = committed_refusal {
         conflicts.insert(
             0,
@@ -929,18 +959,34 @@ fn load_records_resolved(root: &Path, dir: &str) -> io::Result<Vec<(Ledger, bool
         Err(error) => return Err(error),
     };
     let mut records = Vec::new();
-    for relative in names
-        .into_iter()
-        .filter(|name| Path::new(name).extension().is_some_and(|ext| ext == "json"))
-        .map(|name| Path::new(dir).join(name))
-    {
+    for entry in &names {
+        let relative = Path::new(dir).join(entry);
+        let Some(extension) = relative.extension().and_then(|ext| ext.to_str()) else {
+            continue;
+        };
+        if !extension.eq_ignore_ascii_case("json") {
+            continue;
+        }
         let LedgerRead::Trusted(text) = read_ledger_record(root, &relative)? else {
             continue;
         };
-        let Some(name) = relative.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        let Ok(mut ledger) = parse_ledger(&text, name) else {
+        // The canonical interpretation first: an exact `.json` entry
+        // filed under the record's own name.
+        let mut ledger = None;
+        if extension == "json" {
+            if let Some(stem) = relative.file_stem().and_then(|stem| stem.to_str()) {
+                ledger = parse_ledger(&text, stem).ok();
+            }
+        }
+        // A case-only rename on a case-insensitive filesystem hides a
+        // proven record from the exact interpretation while the
+        // canonical path still resolves to it — the alias then speaks
+        // for every bundle, the same standing the same-name direct read
+        // already has.
+        if ledger.is_none() {
+            ledger = case_alias_record(root, dir, entry, &names, &text)?;
+        }
+        let Some(mut ledger) = ledger else {
             continue;
         };
         let changed = reconcile_intents(root, &mut ledger);
@@ -948,6 +994,64 @@ fn load_records_resolved(root: &Path, dir: &str) -> io::Result<Vec<(Ledger, bool
     }
     Ok(records)
 }
+
+/// Just enough of a record to learn the name it declares — the strict
+/// parse and provenance check run only after the alias is proven.
+#[derive(Deserialize)]
+struct NameProbe {
+    name: String,
+}
+
+/// Whether a scan entry that is only a case-variant of `<name>.json`
+/// proves the record filed under `name`. A case-only rename on a
+/// case-insensitive filesystem (`first.json` → `first.JSON`) drops the
+/// record from the exact `.json` interpretation while the canonical
+/// path still resolves to it — and the same-name direct read recovers
+/// it only for `first` itself. Every other bundle needs the alias in
+/// this scan or a peer can pass preview and install over ownership it
+/// records, then lose its files when `first` uninstalls. The canonical
+/// path must resolve to the alias's own bytes: on a case-sensitive
+/// filesystem `first.JSON` is a distinct file from `first.json` — the
+/// canonical-path check — and claims nothing for `first`.
+fn case_alias_record(
+    root: &Path,
+    dir: &str,
+    entry: &str,
+    names: &[String],
+    text: &str,
+) -> io::Result<Option<Ledger>> {
+    // The declared identity decides which canonical name the alias
+    // stands for — a record that cannot name itself proves nothing.
+    let probe: NameProbe = match serde_json::from_str(text) {
+        Ok(probe) => probe,
+        Err(_) => return Ok(None),
+    };
+    let canonical = format!("{}.json", probe.name);
+    // The entry must itself be the canonical name under another case —
+    // a record filed under a different name is foreign, not an alias.
+    if !entry.eq_ignore_ascii_case(&canonical) {
+        return Ok(None);
+    }
+    // An exact canonical entry in the same listing owns the record —
+    // a case-sensitive filesystem can hold `first.json` next to
+    // `first.JSON`, and only the exact name is `first`'s record there.
+    if names.iter().any(|listed| listed == &canonical) {
+        return Ok(None);
+    }
+    // The canonical path must resolve to these same bytes. On a
+    // case-insensitive filesystem the alias is the only entry the name
+    // can mean; on a case-sensitive one the path is missing or a
+    // different file and the alias claims nothing.
+    let LedgerRead::Trusted(resolved) = read_ledger_record(root, &Path::new(dir).join(&canonical))?
+    else {
+        return Ok(None);
+    };
+    if resolved != text {
+        return Ok(None);
+    }
+    Ok(parse_ledger(text, &probe.name).ok())
+}
+
 /// Resolve parked `Intent` marks against the live tree: an artifact whose
 /// file still carries the recorded pre-write baseline proves the write
 /// never ran (`Unwritten`); anything else keeps the conservative
@@ -1051,6 +1155,20 @@ fn reconcile_intents(root: &Path, ledger: &mut Ledger) -> bool {
         });
     }
     changed
+}
+
+/// The first mid-attempt mark a record still cannot settle — a target
+/// that will not read, or a revert whose directory entry could not be
+/// confirmed. Install, uninstall and the conflicts preview share this
+/// check so a plan never previews clean against journal evidence the
+/// install refuses on.
+fn unresolved_mark(ledger: &Ledger) -> Option<&LedgerArtifact> {
+    ledger.artifacts.iter().find(|artifact| {
+        matches!(
+            artifact.applied,
+            Some(AppliedOwnership::Intent) | Some(AppliedOwnership::Reverting)
+        )
+    })
 }
 
 /// Drop a reverted write's claim while keeping the evidence the attempt
@@ -1546,14 +1664,7 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         // discard the mark's shadowed proof and its rollback baseline.
         // Refuse before the journal or any artifact is touched; a retry
         // resolves the mark once the target reads or its entry confirms.
-        if let Some(blocked) = pending.as_ref().and_then(|journal| {
-            journal.artifacts.iter().find(|artifact| {
-                matches!(
-                    artifact.applied,
-                    Some(AppliedOwnership::Intent) | Some(AppliedOwnership::Reverting)
-                )
-            })
-        }) {
+        if let Some(blocked) = pending.as_ref().and_then(unresolved_mark) {
             return Err(InstallError::Pending {
                 path: root.join(pending_relative(&bundle.name)),
                 message: format!(
@@ -2298,12 +2409,7 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
     // way. Restoring on the partial answer could drop evidence the
     // record still holds, so refuse while any mark stays unresolved; a
     // retry settles it once the target reads.
-    if let Some(blocked) = ledger.artifacts.iter().find(|artifact| {
-        matches!(
-            artifact.applied,
-            Some(AppliedOwnership::Intent) | Some(AppliedOwnership::Reverting)
-        )
-    }) {
+    if let Some(blocked) = unresolved_mark(&ledger) {
         return Err(UninstallError::Restore {
             failures: vec![format!(
                 "{}: evidence for {} is unresolved — retry once the target reads",
@@ -2347,12 +2453,7 @@ pub fn uninstall_bundle(root: &Path, name: &str) -> Result<UninstallReport, Unin
                         message,
                     })?;
                 reconcile_intents(root, &mut journal);
-                if let Some(blocked) = journal.artifacts.iter().find(|artifact| {
-                    matches!(
-                        artifact.applied,
-                        Some(AppliedOwnership::Intent) | Some(AppliedOwnership::Reverting)
-                    )
-                }) {
+                if let Some(blocked) = unresolved_mark(&journal) {
                     return Err(UninstallError::Restore {
                         failures: vec![format!(
                             "{}: journal evidence for {} is unresolved — retry once the target reads",

@@ -2856,3 +2856,176 @@ fn a_conflicts_preview_reports_an_unprovable_pending_journal() {
         "{conflicts:?}"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn a_case_renamed_ledger_still_blocks_a_peers_overlapping_claim() {
+    // The case-renamed record the `.json` scan misses must claim its
+    // paths against *every* bundle, not just recover on the same-name
+    // direct read: a peer installing over `first`'s recorded ownership
+    // would pass preview, write the path, then lose it when `first`
+    // later uninstalls.
+    let home = TempHome::new("case-renamed-peer");
+    if !case_insensitive(&home) {
+        return;
+    }
+    let mut manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/owned.json"),
+        content: "owned\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+    fs::rename(
+        home.path().join(".ahe/bundles/first.json"),
+        home.path().join(".ahe/bundles/first.JSON"),
+    )
+    .unwrap();
+
+    // A peer claiming one of `first`'s recorded paths must see the
+    // owner in the preview and refuse the install the same way.
+    let mut peer = bundle("second", &["codex"], vec![hook(HookEvent::Stop, "b.sh")]);
+    peer.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/owned.json"),
+        content: "peer\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    let owned = home.path().join("extras/owned.json");
+    let conflicts = bundle_conflicts(home.path(), &peer).expect("conflicts preview");
+    assert!(
+        conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::OwnedByBundle { path, owner }
+                if *path == owned && owner == "first"
+        )),
+        "{conflicts:?}"
+    );
+    let error = install_bundle(home.path(), &peer)
+        .expect_err("a peer claiming the renamed record's paths refuses");
+    assert!(
+        matches!(error, InstallError::Conflicts(ref conflicts)
+        if conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::OwnedByBundle { owner, .. } if owner == "first"
+        ))),
+        "{error}"
+    );
+    // The refused peer wrote nothing over `first`'s file.
+    assert_eq!(home.read("extras/owned.json"), "owned\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_case_renamed_pending_record_still_claims_its_paths_for_peers() {
+    // The pending scan shares the case-alias rule: an interrupted
+    // install's journal renamed `first.json` -> `first.JSON` still
+    // proves `first`'s marks, so a peer claiming the same path sees
+    // the owner instead of racing a rollback record it could not see.
+    let home = TempHome::new("case-renamed-pending-peer");
+    if !case_insensitive(&home) {
+        return;
+    }
+    let mut manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    manifest.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/owned.json"),
+        content: "owned\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    install_bundle(home.path(), &manifest).expect("install");
+
+    // An interrupted attempt's journal — proven `written` marks —
+    // parked under a case-renamed name, with no committed record left
+    // to speak for the path.
+    let committed = home.read(".ahe/bundles/first.json");
+    fs::remove_file(home.path().join(".ahe/bundles/first.json")).unwrap();
+    home.write_engine(".ahe/pending/first.json", &committed);
+    fs::rename(
+        home.path().join(".ahe/pending/first.json"),
+        home.path().join(".ahe/pending/first.JSON"),
+    )
+    .unwrap();
+
+    let mut peer = bundle("second", &["codex"], vec![hook(HookEvent::Stop, "b.sh")]);
+    peer.artifacts = vec![Artifact {
+        path: PathBuf::from("extras/owned.json"),
+        content: "peer\n".to_owned(),
+        mode: WriteMode::Create,
+    }];
+    let owned = home.path().join("extras/owned.json");
+    let conflicts = bundle_conflicts(home.path(), &peer).expect("conflicts preview");
+    assert!(
+        conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::OwnedByBundle { path, owner }
+                if *path == owned && owner == "first"
+        )),
+        "{conflicts:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_conflicts_preview_reports_an_unresolved_journal_mark() {
+    // A same-name journal whose parked mark cannot settle — here the
+    // mark's target will not read — refuses the install with
+    // `InstallError::Pending`. The preview must report that blocker:
+    // a matching plan previewing clean against evidence the install
+    // refuses on is how interrupted writes get silently overwritten.
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new("preview-unresolved-mark");
+    let manifest = bundle("first", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    install_bundle(home.path(), &manifest).expect("install");
+
+    // The committed record parked as the pending journal carrying an
+    // `intent` mark — an interrupted attempt the reconcile must settle
+    // against the live file before it may be merged or rewritten.
+    let committed = home.path().join(".ahe/bundles/first.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    fs::remove_file(&committed).unwrap();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    let artifact_path = record["artifacts"][0]["path"].as_str().unwrap().to_owned();
+    record["artifacts"][0]["applied"] = serde_json::json!("intent");
+    record["artifacts"][0]["written"] = serde_json::json!("intent-write");
+    let journal = home.path().join(".ahe/pending/first.json");
+    home.write_engine(
+        ".ahe/pending/first.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+
+    // While the mark's target cannot be read the journal cannot be
+    // resolved: the install refuses and the preview reports the same
+    // journal and target.
+    fs::set_permissions(
+        home.path().join(&artifact_path),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let conflicts = bundle_conflicts(home.path(), &manifest).expect("conflicts preview");
+    assert!(
+        conflicts.iter().any(|c| matches!(
+            c,
+            BundleConflict::PendingJournal { path, target }
+                if *path == journal && *target == PathBuf::from(&artifact_path)
+        )),
+        "{conflicts:?}"
+    );
+    let error = install_bundle(home.path(), &manifest)
+        .expect_err("the same unresolved evidence refuses the install");
+    assert!(matches!(error, InstallError::Pending { .. }), "{error}");
+
+    // Readable again, the mark resolves against the live file and the
+    // matching plan no longer previews a journal blocker.
+    fs::set_permissions(
+        home.path().join(&artifact_path),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let conflicts = bundle_conflicts(home.path(), &manifest).expect("conflicts preview");
+    assert!(
+        !conflicts
+            .iter()
+            .any(|c| matches!(c, BundleConflict::PendingJournal { .. })),
+        "{conflicts:?}"
+    );
+}
