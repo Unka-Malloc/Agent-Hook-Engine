@@ -198,11 +198,12 @@ fn private_temp(path: &Path, text: &str) -> std::io::Result<PathBuf> {
 }
 
 /// The staged verdict's directory entry must not be controllable by
-/// another local user: the parent is either owned by the caller or a
-/// sticky shared directory like `/tmp`, where only the owner can remove
-/// or rename the entry. A foreign-owned writable directory is refused —
-/// the verdict file is owner-only, but the directory entry around the
-/// atomic rename is the custody boundary.
+/// another local user: the parent is either a sticky shared directory
+/// like `/tmp` (only the entry owner can remove or rename it) or a
+/// caller-owned directory no group or other can write. A caller-owned
+/// directory other users can still write is refused — the verdict file
+/// is owner-only, but the directory entry around the atomic rename is
+/// the custody boundary.
 fn private_staging_dir(path: &Path) -> std::io::Result<()> {
     let dir = path
         .parent()
@@ -224,12 +225,21 @@ fn private_staging_dir(path: &Path) -> std::io::Result<()> {
         extern "C" {
             fn geteuid() -> u32;
         }
+        let mode = meta.permissions().mode();
+        let sticky = mode & 0o1000 != 0;
+        // The staged entry stays the caller's to replace only when every
+        // other local user is locked out of the directory entry: a sticky
+        // shared dir like /tmp (only the entry owner renames), or a
+        // caller-owned dir no group/other can write. Ownership alone is
+        // not custody — a caller-owned 0775/0777 dir without the bit is
+        // still replaceable by every other user it grants write to.
         // SAFETY: geteuid has no failure mode.
-        if meta.uid() != unsafe { geteuid() } && meta.permissions().mode() & 0o1000 == 0 {
+        let custodial = sticky || (meta.uid() == unsafe { geteuid() } && mode & 0o022 == 0);
+        if !custodial {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
-                    "verdict staging directory {} is neither caller-owned nor a sticky shared directory",
+                    "verdict staging directory {} is neither a sticky shared directory nor a caller-owned private directory",
                     dir.display()
                 ),
             ));

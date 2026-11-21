@@ -29,6 +29,12 @@ use std::path::{Path, PathBuf};
 pub struct ApplyReport {
     pub changed: Vec<PathBuf>,
     pub unchanged: Vec<PathBuf>,
+    /// The rollback baseline for this call's writes: each changed
+    /// artifact's scope-relative target and the bytes the file held
+    /// immediately before this apply wrote it. A later transaction stage
+    /// that fails (the ledger commit) restores exactly these — never a
+    /// file the attempt left untouched.
+    pub(crate) originals: Vec<(PathBuf, Option<String>)>,
 }
 
 /// Why an installation plan could not be applied.
@@ -177,38 +183,48 @@ pub(crate) fn apply_plan_prepared(
     plan: &InstallationPlan,
     prepared: &[PreparedTarget],
 ) -> Result<ApplyReport, ApplyError> {
+    // Authorization precedes every mutation: all targets must resolve
+    // inside the install's own catalog before a directory is created or
+    // permissions change — a refused plan leaves the tree untouched.
+    let mut targets = Vec::with_capacity(plan.artifacts.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for artifact in &plan.artifacts {
+        let path = target_path(root, artifact)?;
+        if !seen.insert(path.clone()) {
+            return Err(ApplyError::DuplicateArtifact { path });
+        }
+        targets.push(path);
+    }
     // The engine namespace holds lifecycle specs — sensitive stores under
     // the owner-only policy: verified private (created owner-only, proven
     // caller-owned, tightened) before a write touches it; a store that
     // cannot be verified refuses the plan rather than staging sensitive
-    // files in a traversable or foreign directory. Only legitimate spec
-    // artifacts trigger the check — a target `target_path` would refuse
-    // (a forged `.ahe/bundles/…`) must leave the tree untouched.
+    // files in a traversable or foreign directory. Where the platform
+    // offers no anchored I/O every confined operation below refuses —
+    // the namespace must not be created for a plan that can never apply.
     if plan
         .artifacts
         .iter()
         .any(|a| a.path.starts_with(crate::lifecycle::SPEC_DIR) && a.mode == WriteMode::Create)
     {
+        #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
         crate::eval::private_dir(&root.join(ENGINE_NAMESPACE)).map_err(|source| {
             ApplyError::Write {
                 path: root.join(ENGINE_NAMESPACE),
                 source,
             }
         })?;
+        #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
+        return Err(ApplyError::Write {
+            path: root.join(ENGINE_NAMESPACE),
+            source: confinement_unavailable(Path::new(ENGINE_NAMESPACE)),
+        });
     }
     let mut report = ApplyReport::default();
     let mut applied: Vec<Applied> = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
 
     for (index, artifact) in plan.artifacts.iter().enumerate() {
-        let path = target_path(root, artifact).map_err(|e| rollback(root, e, &applied))?;
-        if !seen.insert(path.clone()) {
-            return Err(rollback(
-                root,
-                ApplyError::DuplicateArtifact { path },
-                &applied,
-            ));
-        }
+        let path = targets[index].clone();
 
         let existing = read_confined(root, &artifact.path).map_err(|source| {
             rollback(
@@ -268,6 +284,10 @@ pub(crate) fn apply_plan_prepared(
         });
         report.changed.push(path);
     }
+    report.originals = applied
+        .into_iter()
+        .map(|a| (a.relative, a.original))
+        .collect();
     Ok(report)
 }
 
@@ -890,20 +910,11 @@ pub(crate) fn with_trailing_newline(content: &str) -> String {
 }
 
 fn rollback(root: &Path, failure: ApplyError, applied: &[Applied]) -> ApplyError {
-    let mut failures = Vec::new();
-    for entry in applied.iter().rev() {
-        let outcome = match entry.original.as_deref() {
-            Some(text) => write_confined(root, &entry.relative, text),
-            None => match remove_confined(root, &entry.relative) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            },
-        };
-        if let Err(error) = outcome {
-            failures.push(format!("{}: {error}", entry.relative.display()));
-        }
-    }
+    let originals: Vec<(PathBuf, Option<String>)> = applied
+        .iter()
+        .map(|a| (a.relative.clone(), a.original.clone()))
+        .collect();
+    let failures = restore_originals(root, &originals);
     if failures.is_empty() {
         failure
     } else {
@@ -912,6 +923,33 @@ fn rollback(root: &Path, failure: ApplyError, applied: &[Applied]) -> ApplyError
             restores: failures,
         }
     }
+}
+
+/// Restore the files one apply attempt wrote, newest first — each to the
+/// bytes it held immediately before the write, or removed when it did
+/// not exist. Only entries the attempt recorded are touched: a file the
+/// plan left unchanged keeps whatever ownership it has, and a missing
+/// restore baseline reports `unrestored` rather than guessing.
+pub(crate) fn restore_applied(root: &Path, report: &ApplyReport) -> Vec<String> {
+    restore_originals(root, &report.originals)
+}
+
+fn restore_originals(root: &Path, originals: &[(PathBuf, Option<String>)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (relative, original) in originals.iter().rev() {
+        let outcome = match original.as_deref() {
+            Some(text) => write_confined(root, relative, text),
+            None => match remove_confined(root, relative) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            },
+        };
+        if let Err(error) = outcome {
+            failures.push(format!("{}: {error}", relative.display()));
+        }
+    }
+    failures
 }
 
 // ----------------------------- JSON(C) merge ------------------------------

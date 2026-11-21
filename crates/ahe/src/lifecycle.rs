@@ -868,12 +868,20 @@ fn claim_guard(
                 })
                 .collect();
             held.sort_unstable();
+            let marker = dir.join(format!("{base}.exhausted"));
             for slot in 1..=*n {
                 if held.binary_search(&slot).is_ok() {
                     continue;
                 }
                 match claim_token(dir, &format!("{base}.{slot}"), None)? {
-                    Claim::Claimed(path) => return Ok(GuardClaim::Claimed(path)),
+                    Claim::Claimed(path) => {
+                        // A new claim rewrites the slot set the
+                        // exhaustion record was scanned against — the
+                        // cached verdict is stale from this moment,
+                        // before this delivery's outcome is even known.
+                        let _ = std::fs::remove_file(&marker);
+                        return Ok(GuardClaim::Claimed(path));
+                    }
                     // The listing raced a concurrent claim — the slot is
                     // held after all; keep `held` sorted for the probes.
                     _ => held.insert(held.partition_point(|&s| s < slot), slot),
@@ -887,8 +895,9 @@ fn claim_guard(
             }
             // Every slot stands. A marker is valid only while the slot
             // list it covered is unchanged — a settled or vetoed record
-            // answers without re-reading the tokens.
-            let marker = dir.join(format!("{base}.exhausted"));
+            // answers without re-reading the tokens. A claim under this
+            // lock deletes the record before this point is reached, so a
+            // surviving marker was scanned against exactly `held`.
             let recorded = std::fs::read_to_string(&marker).ok().and_then(|text| {
                 let (status, slots) = text.trim().split_once(':')?;
                 let slots = slots
@@ -1570,18 +1579,34 @@ fn bound_contract(intent: HookIntent, contract: &mut Value) {
     }
 }
 
+/// Events carrying a pending action the host can hold for review — the
+/// only surface where the generic dialect's `permissionDecision` slot has
+/// a native channel. It is the same set `emit` lets a `forward` lower
+/// onto: a review verdict on any other event is a contract the host
+/// does not read.
+fn permission_shaped(event: HookEvent) -> bool {
+    matches!(
+        event,
+        HookEvent::PreToolUse
+            | HookEvent::PermissionRequest
+            | HookEvent::PreShellExec
+            | HookEvent::PreMcpExec
+    )
+}
+
 /// Whether a produced contract actually establishes a decision the
-/// selected harness can act on for this event — not merely whether some
-/// member looks decision-shaped. The accepted vocabulary is per
-/// wire-contract family, taken from the same capability table `emit`
-/// lowers through: the generic (claude) dialect's `decision` verdicts
-/// and `hookSpecificOutput.permissionDecision`, cursor's `continue`
-/// flag, antigravity's documented `decision` domain and
-/// `terminationBehavior`. A decision member whose *value* the host does
-/// not consult — a made-up verdict string, an `{}` answer, a bare
-/// context block — establishes nothing; an applicable enforcement
-/// binding then owes the host a denial, not an abstention.
-fn establishes_decision(harness: &str, contract: &Value) -> bool {
+/// selected harness can act on for the bound event — not merely whether
+/// some member looks decision-shaped. The accepted vocabulary is per
+/// wire-contract family *and* bound event, taken from the same
+/// capability table `emit` lowers through: the generic (claude)
+/// dialect's `decision` verdicts and its `permissionDecision` review
+/// slot (which exists only where a pending action does), cursor's
+/// `continue` flag, antigravity's closed per-event domains. A decision
+/// member whose *value* the host does not consult for this event — a
+/// made-up verdict string, an `{}` answer, a Stop-shaped verdict on
+/// PreToolUse — establishes nothing; an applicable enforcement binding
+/// then owes the host a denial, not an abstention.
+fn establishes_decision(harness: &str, event: HookEvent, contract: &Value) -> bool {
     let Some(map) = contract.as_object() else {
         return false;
     };
@@ -1590,12 +1615,24 @@ fn establishes_decision(harness: &str, contract: &Value) -> bool {
         .unwrap_or_default();
     match family {
         "cursor" => map.get("continue").is_some_and(Value::is_boolean),
-        "antigravity" => {
-            matches!(
+        // Antigravity's domain is closed *and* per-event: PreToolUse
+        // reads {allow, deny}, Stop reads {continue, stop}, and
+        // PostInvocation's held verdict rides `terminationBehavior`.
+        // Every other event documents no decision channel at all.
+        "antigravity" => match event {
+            HookEvent::PreToolUse => matches!(
                 map.get("decision").and_then(Value::as_str),
-                Some("allow" | "deny" | "continue" | "stop")
-            ) || map.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
-        }
+                Some("allow" | "deny")
+            ),
+            HookEvent::Stop => matches!(
+                map.get("decision").and_then(Value::as_str),
+                Some("continue" | "stop")
+            ),
+            HookEvent::PostAgentResponse => {
+                map.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
+            }
+            _ => false,
+        },
         _ => {
             matches!(
                 map.get("decision").and_then(Value::as_str),
@@ -1610,23 +1647,25 @@ fn establishes_decision(harness: &str, contract: &Value) -> bool {
                         | "escalate"
                 )
             ) || map.get("continue").is_some_and(Value::is_boolean)
-                || map
-                    .get("hookSpecificOutput")
-                    .and_then(Value::as_object)
-                    .is_some_and(|hso| {
-                        matches!(
-                            hso.get("permissionDecision").and_then(Value::as_str),
-                            Some("allow" | "deny" | "ask")
-                        )
-                    })
+                || (permission_shaped(event)
+                    && map
+                        .get("hookSpecificOutput")
+                        .and_then(Value::as_object)
+                        .is_some_and(|hso| {
+                            matches!(
+                                hso.get("permissionDecision").and_then(Value::as_str),
+                                Some("allow" | "deny" | "ask")
+                            )
+                        }))
         }
     }
 }
 
-/// Whether the contract's decision is a host-observable denial, per the
-/// same family vocabulary — the verdict a held token records so a later
-/// guarded delivery can replay the applicable outcome.
-fn contract_denies(harness: &str, contract: &Value) -> bool {
+/// Whether the contract's decision is a host-observable denial for the
+/// bound event, per the same family vocabulary — the verdict a held
+/// token records so a later guarded delivery can replay the applicable
+/// outcome.
+fn contract_denies(harness: &str, event: HookEvent, contract: &Value) -> bool {
     let Some(map) = contract.as_object() else {
         return false;
     };
@@ -1636,19 +1675,26 @@ fn contract_denies(harness: &str, contract: &Value) -> bool {
     let top = map.get("decision").and_then(Value::as_str);
     match family {
         "cursor" => map.get("continue") == Some(&Value::Bool(false)),
-        "antigravity" => {
-            matches!(top, Some("deny") | Some("continue"))
-                || map.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
-        }
+        "antigravity" => match event {
+            HookEvent::PreToolUse => top == Some("deny"),
+            // Block lowers to `continue` on Stop — the held verdict
+            // refuses the pending transition.
+            HookEvent::Stop => top == Some("continue"),
+            HookEvent::PostAgentResponse => {
+                map.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
+            }
+            _ => false,
+        },
         _ => {
             matches!(top, Some("block") | Some("deny"))
                 || map.get("continue") == Some(&Value::Bool(false))
-                || map
-                    .get("hookSpecificOutput")
-                    .and_then(Value::as_object)
-                    .and_then(|hso| hso.get("permissionDecision"))
-                    .and_then(Value::as_str)
-                    == Some("deny")
+                || (permission_shaped(event)
+                    && map
+                        .get("hookSpecificOutput")
+                        .and_then(Value::as_object)
+                        .and_then(|hso| hso.get("permissionDecision"))
+                        .and_then(Value::as_str)
+                        == Some("deny"))
         }
     }
 }
@@ -1658,20 +1704,21 @@ fn contract_denies(harness: &str, contract: &Value) -> bool {
 /// forwards for review (a guarded replay cannot reproduce a review, so
 /// it denies rather than abstaining), `pass` otherwise. A bare legacy
 /// `confirmed` line carries no verdict and reads as unresolved.
-fn contract_verdict(harness: &str, contract: &Value) -> &'static str {
-    if contract_denies(harness, contract) {
+fn contract_verdict(harness: &str, event: HookEvent, contract: &Value) -> &'static str {
+    if contract_denies(harness, event, contract) {
         return "deny";
     }
-    let escalated = contract
-        .get("decision")
-        .and_then(Value::as_str)
-        .is_some_and(|d| matches!(d, "defer" | "forward" | "escalate" | "ask"))
-        || contract
+    let escalated = match contract.get("decision").and_then(Value::as_str) {
+        Some("ask") => permission_shaped(event),
+        Some(d) => matches!(d, "defer" | "forward" | "escalate"),
+        None => false,
+    } || (permission_shaped(event)
+        && contract
             .get("hookSpecificOutput")
             .and_then(Value::as_object)
             .and_then(|hso| hso.get("permissionDecision"))
             .and_then(Value::as_str)
-            == Some("ask");
+            == Some("ask"));
     if escalated {
         "escalate"
     } else {
@@ -1691,7 +1738,7 @@ fn deny_possible(harness: &str, event: HookEvent) -> bool {
         ..Default::default()
     };
     crate::emit::emit(harness, event.into(), &rsp)
-        .is_ok_and(|contract| establishes_decision(harness, &contract))
+        .is_ok_and(|contract| establishes_decision(harness, event, &contract))
 }
 
 /// The harness-native denial for an enforcement binding that could not
@@ -1804,7 +1851,25 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
     // housekeeping pass) can never disagree about which slots stand.
     let guard_lock = match &spec.binding.guard {
         Guard::Every => None,
-        _ => eval::lock_state(state_dir, session),
+        // A guard transaction that cannot hold the session lock cannot
+        // run — the quota scan, the token claims and the exhaustion
+        // record all mutate under this boundary, and proceeding
+        // unserialized could miss or overwrite a concurrent claim.
+        _ => match eval::lock_state(state_dir, session) {
+            Some(lock) => Some(lock),
+            None => {
+                diagnostics.push("guard lock unavailable — the claim cannot be serialized".into());
+                if enforce {
+                    return FireOutcome {
+                        fired: false,
+                        skipped: Some(Skip::Unclaimable),
+                        contract: deny_contract(spec, &mut diagnostics),
+                        diagnostics,
+                    };
+                }
+                return skip(Skip::Unclaimable, diagnostics);
+            }
+        },
     };
     let claim = match claim_guard(
         spec,
@@ -1873,7 +1938,7 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
         // a decision the host honors: an empty or decisionless contract
         // abstains too.
         (HookIntent::Enforce, Dispatch::Confirmed)
-            if establishes_decision(&spec.harness, &contract) => {}
+            if establishes_decision(&spec.harness, spec.binding.event, &contract) => {}
         (HookIntent::Enforce, _) => contract = deny_contract(spec, &mut diagnostics),
         // An observation or rewrite binding speaks only its own channel,
         // whatever the helper printed.
@@ -1887,15 +1952,27 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
             // the release runs under the session lock the quota scan
             // holds, so no concurrent claim can miss the freed slot.
             if let Some(path) = &claimed {
-                let _release_lock = eval::lock_state(state_dir, session);
-                if let Err(e) = std::fs::remove_file(path) {
-                    diagnostics.push(format!("guard token release failed: {e}"));
-                }
-                // A freed slot invalidates a recorded quota exhaustion —
-                // the record was written under this same lock.
-                if matches!(spec.binding.guard, Guard::AtMost { .. }) {
-                    let _ =
-                        std::fs::remove_file(dir.join(format!("{}.exhausted", token_base(spec))));
+                match eval::lock_state(state_dir, session) {
+                    Some(_release_lock) => {
+                        if let Err(e) = std::fs::remove_file(path) {
+                            diagnostics.push(format!("guard token release failed: {e}"));
+                        }
+                        // A freed slot invalidates a recorded quota
+                        // exhaustion — the record was written under this
+                        // same lock.
+                        if matches!(spec.binding.guard, Guard::AtMost { .. }) {
+                            let _ = std::fs::remove_file(
+                                dir.join(format!("{}.exhausted", token_base(spec))),
+                            );
+                        }
+                    }
+                    // A release that cannot hold the lock boundary must
+                    // not mutate — the claim stays held, and an
+                    // unresolved hold is the conservative state a later
+                    // delivery reconciles.
+                    None => {
+                        diagnostics.push("state lock unavailable — the claim stays held".into())
+                    }
                 }
             }
             diagnostics.push("reaction was never dispatched — the claim is released".into());
@@ -1911,16 +1988,19 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
             // token confirmed (a later guarded delivery reads a settled
             // claim, not an uncertain one) and commit `fired`/`last` over
             // whatever the file holds now. A lock that cannot be held
-            // skips the commit rather than writing unserialized — but the
-            // confirmation is still appended: a confirmed dispatch left
-            // unmarked reads as an eternally uncertain claim.
+            // skips *both* writes: an unserialized append could land on a
+            // token the sweeper or a concurrent release just reclaimed —
+            // a verdict attached to the wrong claim is worse than one
+            // never recorded, since an unmarked hold already reads as
+            // unresolved and replays as a denial for an enforcement
+            // binding.
             let confirm = |diagnostics: &mut Vec<String>| {
                 if let Some(path) = &claimed {
                     // The recorded verdict rides the confirmation: a
                     // later guarded delivery replays a deny or an
                     // escalation instead of abstaining on the strength
                     // of a bare dispatch marker.
-                    let verdict = contract_verdict(&spec.harness, &contract);
+                    let verdict = contract_verdict(&spec.harness, spec.binding.event, &contract);
                     if let Err(e) = std::fs::OpenOptions::new()
                         .append(true)
                         .open(path)
@@ -1943,9 +2023,10 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
                     }
                 }
                 None => {
-                    confirm(&mut diagnostics);
-                    diagnostics
-                        .push("state lock unavailable — fired commit was not written".into());
+                    diagnostics.push(
+                        "state lock unavailable — the token verdict and fired commit were not written"
+                            .into(),
+                    );
                 }
             }
             FireOutcome {
@@ -2718,6 +2799,78 @@ mod tests {
         };
         let outcome = fire(&spec, &json!({}), "s1", None);
         assert_eq!(outcome.contract["decision"], "block");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforcement_classifies_decisions_against_the_bound_event() {
+        // Antigravity's decision domain is closed *per event*: `stop` is
+        // a real verdict on Stop but a contract the host does not read
+        // on PreToolUse — an enforcement binding there owes a denial.
+        let dir = std::env::temp_dir().join(format!("ahe-evdec-{}", std::process::id()));
+        let spec = |event: HookEvent| Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "antigravity".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                intent: Some(HookIntent::Enforce),
+                ..binding(
+                    "gate",
+                    event,
+                    Reaction::Command {
+                        command: "printf '%s' '{\"decision\":\"stop\"}'".to_owned(),
+                    },
+                )
+            },
+        };
+        // PreToolUse reads only {allow, deny} — a Stop-shaped verdict
+        // establishes nothing, so the host's denial replaces the
+        // delivered contract.
+        let outcome = fire(&spec(HookEvent::PreToolUse), &json!({}), "s1", None);
+        assert_eq!(outcome.contract["decision"], "deny");
+        // On Stop the same member is the host's own approval of the
+        // pending transition — it establishes a decision and passes.
+        let outcome = fire(&spec(HookEvent::Stop), &json!({}), "s2", None);
+        assert_eq!(outcome.contract["decision"], "stop");
+        assert!(outcome.fired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reclaimed_quota_slot_invalidates_the_recorded_exhaustion() {
+        // The exhaustion marker is keyed by slot numbers — a slot freed
+        // outside the engine and claimed again must drop the cached
+        // verdict, or a fresh unsettled claim inherits a verdict it
+        // never earned.
+        let dir = std::env::temp_dir().join(format!("ahe-exh-{}", std::process::id()));
+        let tokens = token_dir(&dir, "s1");
+        std::fs::create_dir_all(&tokens).unwrap();
+        std::fs::write(tokens.join("ops-call.1"), "confirmed pass\n").unwrap();
+        std::fs::write(tokens.join("ops-call.exhausted"), "settled:1,2\n").unwrap();
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: dir.to_string_lossy().into_owned(),
+            binding: Binding {
+                intent: Some(HookIntent::Enforce),
+                guard: Guard::AtMost { n: 2 },
+                ..binding(
+                    "call",
+                    HookEvent::PreToolUse,
+                    Reaction::Command {
+                        command: "printf '%s' '{}'".to_owned(),
+                    },
+                )
+            },
+        };
+        let outcome = fire(&spec, &json!({}), "s1", None);
+        assert!(outcome.fired);
+        assert!(
+            !tokens.join("ops-call.exhausted").exists(),
+            "a fresh claim drops the stale exhaustion record"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

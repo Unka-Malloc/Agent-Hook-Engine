@@ -985,19 +985,21 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             // upgraded ownership evidence — uninstall must not preserve a
             // file this run demonstrably wrote.
             if &ledger != committed.expect("checked") {
-                crate::eval::private_dir(&root.join(LEDGER_DIR)).map_err(|source| {
-                    InstallError::Ledger {
-                        path: ledger_file.clone(),
+                if let Err(source) =
+                    crate::eval::private_dir(&root.join(LEDGER_DIR)).and_then(|()| {
+                        write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&ledger))
+                    })
+                {
+                    // The committed record stays the old one — restore
+                    // only what this attempt wrote, to the bytes each
+                    // target held immediately before the apply, so the
+                    // tree matches the ledger that describes it.
+                    return Err(InstallError::Ledger {
+                        path: ledger_file,
                         source,
-                        unrestored: Vec::new(),
-                    }
-                })?;
-                write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&ledger))
-                    .map_err(|source| InstallError::Ledger {
-                        path: ledger_file.clone(),
-                        source,
-                        unrestored: Vec::new(),
-                    })?;
+                        unrestored: super::apply::restore_applied(root, &apply),
+                    });
+                }
             }
             // A stray pending record means a previous commit crashed after
             // writing the ledger — clean it up and report idempotent success.
@@ -1014,25 +1016,14 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
         if let Err(source) = crate::eval::private_dir(&root.join(LEDGER_DIR)).and_then(|()| {
             write_confined(root, &ledger_relative(&bundle.name), &ledger_text(&ledger))
         }) {
-            // The plan applied but cannot be uninstalled — put the captured
-            // originals back rather than leave residue without a record. The
-            // pending record stays: it is the crash baseline a retry needs.
-            let mut unrestored = Vec::new();
-            for artifact in ledger.artifacts.iter().rev() {
-                let relative = Path::new(&artifact.path);
-                let display = root.join(relative);
-                let outcome = match artifact.original.as_deref() {
-                    Some(original) => write_confined(root, relative, original),
-                    None => match remove_confined(root, relative) {
-                        Ok(()) => Ok(()),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                        Err(error) => Err(error),
-                    },
-                };
-                if let Err(error) = outcome {
-                    unrestored.push(format!("{}: {error}", display.display()));
-                }
-            }
+            // The plan applied but cannot be uninstalled — restore only
+            // what this attempt wrote, to the bytes each target held
+            // immediately before the apply. A file the apply left
+            // untouched keeps whatever content and ownership it has —
+            // restoring a recorded original onto it would roll back a
+            // file this run never changed. The pending record stays: it
+            // is the crash baseline a retry needs.
+            let unrestored = super::apply::restore_applied(root, &apply);
             return Err(InstallError::Ledger {
                 path: ledger_file,
                 source,
