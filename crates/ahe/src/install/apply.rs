@@ -183,10 +183,19 @@ pub(crate) fn prepare_targets(root: &Path, plan: &InstallationPlan) -> Vec<Prepa
 pub(crate) enum WriteStage {
     Intent,
     Landed,
+    /// A revert is about to run on this path: the journal records the
+    /// intent before the target changes, so a crash mid-rollback leaves
+    /// a mark the next reader resolves against the live file instead of
+    /// trusting a `Written` that may no longer hold.
+    Reverting,
     /// A landed write rollback just reverted: the journal must drop the
     /// proof so a stale `Written` cannot later claim a file that now
     /// belongs to whoever wrote the matching bytes next.
     Reverted,
+    /// The restore left the file alone — it moved on under newer bytes
+    /// but may still carry this attempt's merge contributions, so the
+    /// journal proof stands.
+    Skipped,
 }
 
 /// Apply every artifact under `root`, restoring already-written files if a
@@ -977,13 +986,13 @@ fn rollback(
         .map(|a| (a.relative.clone(), a.original.clone(), a.written.clone()))
         .collect();
     let failures = restore_originals(root, &originals, &mut |relative, status| {
-        // A skip is not a revert: the file moved on under newer bytes but
-        // may still carry this attempt's merge contributions — the journal
-        // proof stays either way and only a true revert drops it.
-        if status == RevertStatus::Reverted {
-            if let Some(record) = applied.iter().find(|a| a.relative == relative) {
-                on_applied(record, WriteStage::Reverted)?;
-            }
+        let stage = match status {
+            RevertStatus::Reverting => WriteStage::Reverting,
+            RevertStatus::Reverted => WriteStage::Reverted,
+            RevertStatus::Skipped => WriteStage::Skipped,
+        };
+        if let Some(record) = applied.iter().find(|a| a.relative == relative) {
+            on_applied(record, stage)?;
         }
         Ok(())
     });
@@ -1007,13 +1016,16 @@ fn rollback(
 /// writer and is left alone. Only entries the attempt recorded are
 /// touched, and a missing restore baseline reports `unrestored` rather
 /// than guessing.
-/// Per-path outcome of a restore pass. `Reverted` means the file was
-/// put back to its pre-attempt bytes (or removed when it had none) or
-/// was already gone — nothing the attempt wrote remains. `Skipped`
-/// means the file moved on under newer bytes: the revert left it alone
-/// by design, and the attempt's contributions may still be inside.
+/// Per-path transition of a restore pass. `Reverting` fires before the
+/// target changes so a journal can record the intent. `Reverted` means
+/// the file was put back to its pre-attempt bytes (or removed when it
+/// had none), was already there, or was already gone — nothing the
+/// attempt wrote remains. `Skipped` means the file moved on under
+/// newer bytes: the revert left it alone by design, and the attempt's
+/// contributions may still be inside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RevertStatus {
+    Reverting,
     Reverted,
     Skipped,
 }
@@ -1036,6 +1048,16 @@ fn restore_originals(
 ) -> Vec<(PathBuf, String)> {
     let mut failures = Vec::new();
     for (relative, original, written) in originals.iter().rev() {
+        // The revert intent is durable before the target changes: a
+        // crash between the two leaves the journal's `Reverting` mark
+        // for the next reader to resolve against the live file rather
+        // than a `Written` mark that may no longer hold. If the intent
+        // cannot be recorded the restore does not run — the file and
+        // its mark stay consistent.
+        if let Err(error) = notify(relative, RevertStatus::Reverting) {
+            failures.push((relative.clone(), format!("journal: {error}")));
+            continue;
+        }
         // Restore only a file still holding exactly this attempt's
         // bytes: a target that changed since belongs to a newer writer —
         // reverting it would roll back work the attempt never saw, and a
@@ -1058,6 +1080,10 @@ fn restore_originals(
                     }
                 }
             }
+            // Already at its recorded baseline — another writer
+            // completed the revert (or it was a no-op write): the
+            // attempt's claim resolves without touching the target.
+            Ok(current) if current == *original => Some(RevertStatus::Reverted),
             // Moved on under newer bytes — left alone by design, but
             // the attempt's merge contributions may still be inside, so
             // the caller must not treat this as a successful revert.
@@ -1892,6 +1918,38 @@ mod tests {
     }
 
     #[test]
+    fn a_target_back_at_its_baseline_reports_reverted() {
+        // Another writer already restored the file to its exact
+        // pre-attempt bytes: the attempt's changes are gone, so the
+        // outcome is a revert — not a skip that would keep the claim.
+        let root = restore_root("baseline");
+        std::fs::write(root.join("doc.json"), "baseline\n").unwrap();
+        let originals = vec![(
+            PathBuf::from("doc.json"),
+            Some("baseline\n".to_owned()),
+            "engine\n".to_owned(),
+        )];
+        let mut seen = Vec::new();
+        let failures = restore_originals(&root, &originals, &mut |relative, status| {
+            seen.push((relative.to_owned(), status));
+            Ok(())
+        });
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(
+            seen,
+            vec![
+                (PathBuf::from("doc.json"), RevertStatus::Reverting),
+                (PathBuf::from("doc.json"), RevertStatus::Reverted),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("doc.json")).unwrap(),
+            "baseline\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_moved_on_target_is_skipped_not_reverted() {
         // A file that changed since the write is left alone by design —
         // but the attempt's merge contributions may still be inside, so
@@ -1911,7 +1969,10 @@ mod tests {
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(
             seen,
-            vec![(PathBuf::from("doc.json"), RevertStatus::Skipped)]
+            vec![
+                (PathBuf::from("doc.json"), RevertStatus::Reverting),
+                (PathBuf::from("doc.json"), RevertStatus::Skipped),
+            ]
         );
         assert_eq!(
             std::fs::read_to_string(root.join("doc.json")).unwrap(),
@@ -1942,7 +2003,9 @@ mod tests {
         assert_eq!(
             order,
             vec![
+                (PathBuf::from("b.txt"), RevertStatus::Reverting),
                 (PathBuf::from("b.txt"), RevertStatus::Reverted),
+                (PathBuf::from("a.txt"), RevertStatus::Reverting),
                 (PathBuf::from("a.txt"), RevertStatus::Reverted),
             ]
         );

@@ -1593,6 +1593,130 @@ fn a_reverted_retry_hands_back_the_established_proof() {
 }
 
 #[test]
+fn a_parked_revert_intent_reconciles_against_the_live_file() {
+    // A crash inside the restore window leaves `applied: "reverting"`:
+    // the file still carrying the write proves the revert never ran
+    // (the claim stands and uninstall restores the baseline); the file
+    // back at its baseline proves the revert completed (the claim
+    // drops and nothing is undone).
+    let home = TempHome::new("reverting-reconcile");
+    let before = "{\n  \"hooks\": {\"Stop\": []}\n}\n";
+    home.write(".claude/settings.json", before);
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    let committed = home.path().join(".ahe/bundles/a4aa-core.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    let written = record["artifacts"][0]["written"].clone();
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(&committed, home.path().join(".ahe/pending/a4aa-core.json")).unwrap();
+
+    // Case one: the crash landed before the target changed — live
+    // bytes still equal the recorded write, so the ownership stands
+    // and uninstall restores the recorded baseline.
+    record["artifacts"][0]["applied"] = serde_json::json!("reverting");
+    home.write_engine(
+        ".ahe/pending/a4aa-core.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert_eq!(report.restored.len(), 1, "{report:?}");
+    assert_eq!(
+        fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
+        before
+    );
+
+    // Case two: the revert completed before the crash — the file is
+    // already at its baseline, so the dropped claim leaves it alone.
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    record["artifacts"][0]["applied"] = serde_json::json!("reverting");
+    record["artifacts"][0]["written"] = written;
+    home.write_engine(
+        ".ahe/pending/a4aa-core.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert!(
+        report.restored.is_empty() && report.removed.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn a_drift_retry_keeps_the_journal_proven_marks() {
+    // Attempt 1 merges a.sh into settings, then a drifted merge target
+    // stops the apply. The rollback skips settings because a host edit
+    // preserving the entry landed in the window — the journal keeps the
+    // proven `Written` mark. The drift retry re-registers baselines
+    // from scratch; carrying the journal's proven evidence forward is
+    // what keeps ownership of entries still on disk.
+    let home = TempHome::new("drift-proof-carry");
+    home.write(".claude/settings.json", "{\"hooks\":{}}\n");
+    home.write("doc.json", "{\"mine\":{}}\n");
+    let mut manifest = bundle("kit", &["claude"], vec![hook(HookEvent::Stop, "a.sh")]);
+    let mut artifacts: Vec<Artifact> = (0..8)
+        .map(|i| Artifact {
+            path: PathBuf::from(format!("pad{i}.txt")),
+            content: format!("pad {i}\n"),
+            mode: WriteMode::Create,
+        })
+        .collect();
+    artifacts.push(Artifact {
+        path: PathBuf::from("doc.json"),
+        content: "{\"c\":3}".to_owned(),
+        mode: WriteMode::JsonMerge {
+            at: "mine".to_owned(),
+        },
+    });
+    manifest.artifacts = artifacts;
+
+    let settings = home.path().join(".claude/settings.json");
+    let doc = home.path().join("doc.json");
+    let pending = home.path().join(".ahe/pending/kit.json");
+    let drifter = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !pending.exists() && std::time::Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+        // Drift the last merge target after registration — the apply
+        // stops at its baseline check.
+        fs::write(&doc, "{\"mine\":{\"x\":1}}\n").unwrap();
+        // Then edit settings — preserving the bundle's entry — before
+        // the rollback's restore reads it.
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&settings) {
+                if text.contains("a.sh") {
+                    let mut edited: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    edited["theme"] = serde_json::json!("dark");
+                    fs::write(&settings, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+                    return;
+                }
+            }
+            std::hint::spin_loop();
+        }
+    });
+    install_bundle(home.path(), &manifest).expect("install");
+    drifter.join().unwrap();
+
+    uninstall_bundle(home.path(), "kit").expect("uninstall");
+    let after: serde_json::Value =
+        serde_json::from_str(&home.read(".claude/settings.json")).unwrap();
+    assert_eq!(after["theme"], serde_json::json!("dark"), "{after}");
+    assert!(
+        !after.to_string().contains("a.sh"),
+        "the proven entry is removed: {after}"
+    );
+}
+
+#[test]
 fn a_baseline_drift_before_apply_reregisters_the_pending_record() {
     let home = TempHome::new("drift-reregister");
     home.write(

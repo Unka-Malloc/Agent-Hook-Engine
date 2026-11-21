@@ -442,6 +442,11 @@ enum AppliedOwnership {
     /// live file when the record is read: still-matching baseline means
     /// the write never ran.
     Intent,
+    /// A rollback revert was persisted but its outcome never was — a
+    /// crash inside the restore window. Reconciled against the live
+    /// file when the record is read: bytes still matching the write
+    /// mean the revert never ran, baseline-or-absent means it did.
+    Reverting,
     Unwritten,
     Unknown,
 }
@@ -453,6 +458,7 @@ fn ser_applied<S: serde::Serializer>(
     match applied {
         Some(AppliedOwnership::Written) => serializer.serialize_str("written"),
         Some(AppliedOwnership::Intent) => serializer.serialize_str("intent"),
+        Some(AppliedOwnership::Reverting) => serializer.serialize_str("reverting"),
         Some(AppliedOwnership::Unwritten) => serializer.serialize_str("unwritten"),
         Some(AppliedOwnership::Unknown) => serializer.serialize_str("unknown"),
         None => serializer.serialize_none(),
@@ -474,6 +480,7 @@ fn de_applied<'de, D: serde::Deserializer<'de>>(
         Some(serde_json::Value::String(text)) => match text.as_str() {
             "written" => Some(AppliedOwnership::Written),
             "intent" => Some(AppliedOwnership::Intent),
+            "reverting" => Some(AppliedOwnership::Reverting),
             "unwritten" => Some(AppliedOwnership::Unwritten),
             "unknown" => Some(AppliedOwnership::Unknown),
             _ => return Err(serde::de::Error::custom("invalid applied ownership record")),
@@ -784,6 +791,33 @@ fn load_records(root: &Path, dir: &str) -> Vec<Ledger> {
 /// `Written` so restore paths still try to undo the change.
 fn reconcile_intents(root: &Path, ledger: &mut Ledger) {
     for artifact in &mut ledger.artifacts {
+        if artifact.applied == Some(AppliedOwnership::Reverting) {
+            // A parked revert intent resolves like the restore it was
+            // about to run: the live file at-or-past its baseline — or
+            // gone — proves the revert completed; bytes still matching
+            // the write prove it never ran; anything else cannot prove
+            // the revert, so the claim stands.
+            let live = read_confined(root, Path::new(&artifact.path));
+            let reverted = match &live {
+                Ok(live) if live == &artifact.original => true,
+                Ok(None) => true,
+                Ok(live)
+                    if artifact
+                        .written
+                        .as_deref()
+                        .is_some_and(|w| live.as_deref() == Some(w)) =>
+                {
+                    false
+                }
+                _ => false,
+            };
+            if reverted {
+                revert_record(artifact);
+            } else {
+                artifact.applied = Some(AppliedOwnership::Written);
+            }
+            continue;
+        }
         if artifact.applied != Some(AppliedOwnership::Intent) {
             continue;
         }
@@ -857,17 +891,24 @@ fn restore_applied_journaled(
     name: &str,
 ) -> Vec<String> {
     super::apply::restore_applied(root, apply, &mut |relative, status| {
-        if status != super::apply::RevertStatus::Reverted {
-            return Ok(());
-        }
-        let Some(record) = ledger
+        if let Some(record) = ledger
             .artifacts
             .iter_mut()
             .find(|a| a.path == relative.to_string_lossy())
-        else {
-            return Ok(());
-        };
-        revert_record(record);
+        {
+            match status {
+                super::apply::RevertStatus::Reverting => {
+                    record.applied = Some(AppliedOwnership::Reverting);
+                }
+                super::apply::RevertStatus::Reverted => revert_record(record),
+                super::apply::RevertStatus::Skipped => match record.mode {
+                    // A moved-on whole-file write owns nothing that
+                    // remains; a merge may still carry contributions.
+                    WriteMode::Create => revert_record(record),
+                    WriteMode::JsonMerge { .. } => record.applied = Some(AppliedOwnership::Written),
+                },
+            }
+        }
         write_confined(root, &pending_relative(name), &ledger_text(ledger))
     })
 }
@@ -892,7 +933,7 @@ fn merge_pending_evidence(ledger: &mut Ledger, pending: &Ledger) {
             // A committed ledger's absent field implies ownership the
             // same way `Written` does.
             Some(AppliedOwnership::Written) | None => 3,
-            Some(AppliedOwnership::Intent) => 2,
+            Some(AppliedOwnership::Intent) | Some(AppliedOwnership::Reverting) => 2,
             Some(AppliedOwnership::Unwritten) => 1,
             Some(AppliedOwnership::Unknown) => 0,
         };
@@ -1158,10 +1199,10 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 merge_pending_evidence(&mut ledger, journal);
             }
             ledger
-        } else if let Some(pending) = pending.filter(|_| resume) {
-            pending
+        } else if let Some(journal) = pending.as_ref().filter(|_| resume) {
+            journal.clone()
         } else {
-            let ledger = Ledger {
+            let mut ledger = Ledger {
                 schema: LEDGER_SCHEMA.to_owned(),
                 name: bundle.name.clone(),
                 artifacts: attempt_artifacts(root, &plan, &states)?,
@@ -1179,6 +1220,15 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                         .collect(),
                 ),
             };
+            // A drift retry re-registers baselines from scratch — but the
+            // journal this call's earlier attempt parked still holds
+            // proven evidence (a rollback skip leaves `Written` on a
+            // moved-on target whose merge entries remain on disk).
+            // Fold its proven marks in so surviving ownership is not
+            // discarded with the superseded snapshot.
+            if let Some(journal) = pending.as_ref().filter(|_| parked_here) {
+                merge_pending_evidence(&mut ledger, journal);
+            }
             // Park the record before the first host file changes — the crash
             // window keeps a rollback baseline instead of trusting
             // already-rewritten files as "originals" on retry. Provenance
@@ -1246,6 +1296,12 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 return Ok(());
             };
             match stage {
+                // The revert intent persists before the target changes —
+                // a crash mid-rollback leaves this mark for the next
+                // reader to resolve against the live file.
+                WriteStage::Reverting => {
+                    record.applied = Some(AppliedOwnership::Reverting);
+                }
                 // A rolled-back write restores whatever evidence it
                 // shadowed — an earlier attempt's proven mark stands —
                 // or drops the proof entirely when there was none, so a
@@ -1253,6 +1309,15 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 // Evidence stays for writes the rollback could not
                 // revert (they never reach this arm).
                 WriteStage::Reverted => revert_record(record),
+                // The restore found the file moved on under newer bytes.
+                // A whole-file write leaves nothing of ours behind when
+                // its bytes are gone — drop the claim like a revert —
+                // while a merge's proven contributions may still be
+                // inside and keep their mark.
+                WriteStage::Skipped => match record.mode {
+                    WriteMode::Create => revert_record(record),
+                    WriteMode::JsonMerge { .. } => record.applied = Some(AppliedOwnership::Written),
+                },
                 // Landed after this attempt's own Intent: the per-attempt
                 // fields were set at the intent stage — only the mark
                 // upgrades.
@@ -1281,7 +1346,9 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                     record.applied = Some(match stage {
                         WriteStage::Intent => AppliedOwnership::Intent,
                         WriteStage::Landed => AppliedOwnership::Written,
-                        WriteStage::Reverted => unreachable!("handled"),
+                        WriteStage::Reverting | WriteStage::Reverted | WriteStage::Skipped => {
+                            unreachable!("handled")
+                        }
                     });
                     // The intent record carries the bytes about to be
                     // written: a resume reconciling `Intent` can prove the
