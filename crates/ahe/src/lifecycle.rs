@@ -146,16 +146,30 @@ impl Spec {
     }
 
     /// `lifecycle.<set>.<binding>.seen` — events delivered to this binding.
+    /// Encoded components keep dotted names injective: `a.b`/`c` and
+    /// `a`/`b.c` can never share one counter.
     pub fn seen_key(&self) -> String {
-        format!("lifecycle.{}.{}.seen", self.set, self.binding.name)
+        format!(
+            "lifecycle.{}.{}.seen",
+            eval::encode_component(&self.set),
+            eval::encode_component(&self.binding.name)
+        )
     }
     /// `lifecycle.<set>.<binding>.fired` — reactions actually performed.
     pub fn fired_key(&self) -> String {
-        format!("lifecycle.{}.{}.fired", self.set, self.binding.name)
+        format!(
+            "lifecycle.{}.{}.fired",
+            eval::encode_component(&self.set),
+            eval::encode_component(&self.binding.name)
+        )
     }
     /// `lifecycle.<set>.<binding>.last` — epoch seconds of the last fire.
     pub fn last_key(&self) -> String {
-        format!("lifecycle.{}.{}.last", self.set, self.binding.name)
+        format!(
+            "lifecycle.{}.{}.last",
+            eval::encode_component(&self.set),
+            eval::encode_component(&self.binding.name)
+        )
     }
 }
 
@@ -421,7 +435,13 @@ pub fn capabilities(harness: &str) -> Option<Vec<EventCaps>> {
 // ------------------------------ lowering ----------------------------------
 
 fn spec_path(set: &str, harness: &str, binding: &Binding) -> String {
-    format!("{SPEC_DIR}/{set}-{harness}-{}.json", binding.name)
+    // Same injective-bounded encoding as the guard token: a `-` join of
+    // raw names both collides distinct (set, harness, name) triples and
+    // can overflow the filename component at maximum lengths.
+    format!(
+        "{SPEC_DIR}/{}.json",
+        eval::encode_component(&format!("{}\u{0}{}\u{0}{}", set, harness, binding.name))
+    )
 }
 
 /// The store entry one supported binding lowers to: `ahe fire` pointed at
@@ -488,7 +508,15 @@ fn lower(
         let unenforceable = support != Support::Unsupported
             && intent_of(binding) == HookIntent::Enforce
             && !deny_possible(harness, binding.event);
-        if unenforceable {
+        // A Prompt reaction is only as deliverable as the channel that
+        // would carry it: probe the emitter once at declaration so a
+        // binding whose context can never reach the host (antigravity's
+        // PostToolUse accepts only `{}`) reports unsupported instead of
+        // adapting a hook that fails on every delivery.
+        let undeliverable = support != Support::Unsupported
+            && matches!(binding.reaction, Reaction::Prompt { .. })
+            && !prompt_deliverable(harness, binding.event);
+        if unenforceable || undeliverable {
             support = Support::Unsupported;
         }
         let item = format!("lifecycle.{}", binding.name);
@@ -498,6 +526,8 @@ fn lower(
                 support,
                 note: Some(if unenforceable {
                     "surface cannot spell a denial on the bound event — enforce intent unenforceable".to_owned()
+                } else if undeliverable {
+                    "event's output channel refuses prompt context — reaction cannot deliver".to_owned()
                 } else {
                     fallback_note(&descriptor.surface, binding.event)
                 }),
@@ -631,8 +661,27 @@ fn token_dir(state_dir: &Path, session: &str) -> PathBuf {
         .join(eval::encode_component(session))
 }
 
+/// The request id a reaction hands its endpoint. A held claim names the
+/// delivery's slot scoped to its session — the token basename alone is
+/// shared across sessions, so an endpoint deduplicates a retried dispatch
+/// without two sessions ever reusing one request id. An unbounded
+/// (`Every`) delivery cannot dedupe; each fire mints a fresh id so two
+/// deliveries in one second cannot collapse either.
+fn request_id(claimed: Option<&Path>, session: &str, spec: &Spec) -> String {
+    claimed
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .map(|base| format!("{}-{}", eval::encode_component(session), base))
+        .unwrap_or_else(|| format!("{}-{}", token_base(spec), claim_identity()))
+}
+
 fn token_base(spec: &Spec) -> String {
-    format!("{}-{}", spec.set, spec.binding.name)
+    // The join must be injective and bounded: `set-name` lets ("a-b",
+    // "c") and ("a", "b-c") collide on one quota, and two maximum-length
+    // names overflow the 255-byte filename component. encode_component
+    // maps every byte, so a NUL separator can never appear in a raw
+    // name — the pair encodes unambiguously and stays inside the
+    // component limit even at maximum length.
+    eval::encode_component(&format!("{}\u{0}{}", spec.set, spec.binding.name))
 }
 
 /// The outcome of one atomic `create_new` token claim.
@@ -1865,6 +1914,17 @@ fn deny_possible(harness: &str, event: HookEvent) -> bool {
         .is_ok_and(|contract| establishes_decision(harness, event, &contract))
 }
 
+/// Whether a Prompt reaction can reach the host on this event — the same
+/// emission path `perform_reaction` takes, probed at declaration time so
+/// planning never adapts a binding that fails on every delivery.
+fn prompt_deliverable(harness: &str, event: HookEvent) -> bool {
+    let rsp = crate::eval::Response {
+        contexts: vec!["ahe-deliverability-probe".to_owned()],
+        ..Default::default()
+    };
+    crate::emit::emit(harness, event.into(), &rsp).is_ok()
+}
+
 /// The harness-native denial for an enforcement binding that could not
 /// produce a valid decision — an applicable Enforce hook can no longer
 /// abstain by default. Where the surface cannot spell a denial the
@@ -2047,12 +2107,11 @@ pub fn fire(spec: &Spec, payload: &Value, session: &str, state_dir: Option<&str>
     };
     drop(guard_lock);
 
-    // A stable idempotency handle: the claimed token names this delivery,
-    // so an endpoint can deduplicate a retried dispatch.
-    let idempotency = claimed
-        .as_ref()
-        .and_then(|(path, _)| path.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| format!("{}-{}", token_base(spec), epoch_secs()));
+    let idempotency = request_id(
+        claimed.as_ref().map(|(path, _)| path.as_path()),
+        session,
+        spec,
+    );
 
     let (mut contract, dispatch) = perform_reaction(spec, payload, &idempotency, &mut diagnostics);
     match (intent_of(&spec.binding), dispatch) {
@@ -2524,13 +2583,13 @@ mod tests {
         let spec = plan
             .artifacts
             .iter()
-            .find(|a| a.path == Path::new(".ahe/lifecycle/ops-claude-receipt.json"))
+            .find(|a| a.path == Path::new(".ahe/lifecycle/s-ops%00claude%00receipt.json"))
             .expect("spec artifact");
         assert!(matches!(spec.mode, WriteMode::Create));
         assert!(!plan
             .artifacts
             .iter()
-            .any(|a| a.path == Path::new(".ahe/lifecycle/ops-claude-idle-nudge.json")));
+            .any(|a| a.path == Path::new(".ahe/lifecycle/s-ops%00claude%00idle-nudge.json")));
 
         // The spec round-trips into what `ahe fire` reads.
         let parsed = Spec::from_json(&spec.content).expect("spec parses");
@@ -2573,8 +2632,14 @@ mod tests {
 
         // The persisted state records seen/fired for incremental conditions.
         let state = State::load(&dir, "s1");
-        assert_eq!(state.counters.get("lifecycle.ops.receipt.seen"), Some(&2));
-        assert_eq!(state.counters.get("lifecycle.ops.receipt.fired"), Some(&1));
+        assert_eq!(
+            state.counters.get("lifecycle.s-ops.s-receipt.seen"),
+            Some(&2)
+        );
+        assert_eq!(
+            state.counters.get("lifecycle.s-ops.s-receipt.fired"),
+            Some(&1)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2638,7 +2703,7 @@ mod tests {
                 // the `seen` counter the shim maintains is the increment.
                 condition: Some(Expr::Ge {
                     a: Box::new(Expr::Counter {
-                        name: "lifecycle.ops.warm.seen".to_owned(),
+                        name: "lifecycle.s-ops.s-warm.seen".to_owned(),
                     }),
                     b: Box::new(Expr::Lit { v: json!(2) }),
                 }),
@@ -2741,7 +2806,7 @@ mod tests {
         assert!(plan
             .artifacts
             .iter()
-            .any(|a| a.path == Path::new(".ahe/lifecycle/ops-claude-receipt.json")));
+            .any(|a| a.path == Path::new(".ahe/lifecycle/s-ops%00claude%00receipt.json")));
     }
 
     #[test]
@@ -2816,15 +2881,15 @@ mod tests {
         // permanent exhaustion marker seals the quota, so a released
         // slot is reclaimable instead of the guard wedging forever.
         let tokens = token_dir(&dir, "s1");
-        assert!(tokens.join("ops-capped.1").exists());
-        assert!(!tokens.join("ops-capped.exhausted").exists());
+        assert!(tokens.join("s-ops%00capped.1").exists());
+        assert!(!tokens.join("s-ops%00capped.exhausted").exists());
         assert_eq!(
             fire(&spec, &payload, "s1", None).skipped,
             Some(Skip::Guarded)
         );
         // A claim released without dispatch frees the slot: the next
         // delivery takes it instead of inheriting a stale exhaustion.
-        std::fs::remove_file(tokens.join("ops-capped.1")).unwrap();
+        std::fs::remove_file(tokens.join("s-ops%00capped.1")).unwrap();
         assert!(fire(&spec, &payload, "s1", None).fired);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2865,7 +2930,7 @@ mod tests {
         );
         // The claimed slot was released — no token remains held.
         let tokens = token_dir(&dir, "s1");
-        assert!(!tokens.join("ops-call.once").exists());
+        assert!(!tokens.join("s-ops%00call.once").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2954,14 +3019,14 @@ mod tests {
         };
         let tokens = token_dir(&dir, "s1");
         std::fs::create_dir_all(&tokens).unwrap();
-        std::fs::write(tokens.join("ops-gate.once"), "confirmed deny\n").unwrap();
+        std::fs::write(tokens.join("s-ops%00gate.once"), "confirmed deny\n").unwrap();
         let outcome = fire(&spec, &json!({}), "s1", None);
         assert_eq!(outcome.contract["decision"], "block");
         assert_eq!(outcome.skipped, Some(Skip::Guarded));
         // A bare `confirmed` marker from before verdicts were recorded
         // proves dispatch settled but cannot vouch for the outcome —
         // unresolved means deny, not abstain.
-        std::fs::write(tokens.join("ops-gate.once"), "confirmed\n").unwrap();
+        std::fs::write(tokens.join("s-ops%00gate.once"), "confirmed\n").unwrap();
         let outcome = fire(&spec, &json!({}), "s1", None);
         assert_eq!(outcome.contract["decision"], "block");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3038,8 +3103,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ahe-exh-{}", std::process::id()));
         let tokens = token_dir(&dir, "s1");
         std::fs::create_dir_all(&tokens).unwrap();
-        std::fs::write(tokens.join("ops-call.1"), "confirmed pass\n").unwrap();
-        std::fs::write(tokens.join("ops-call.exhausted"), "settled:1,2\n").unwrap();
+        std::fs::write(tokens.join("s-ops%00call.1"), "confirmed pass\n").unwrap();
+        std::fs::write(tokens.join("s-ops%00call.exhausted"), "settled:1,2\n").unwrap();
         let spec = Spec {
             schema: SPEC_SCHEMA.to_owned(),
             set: "ops".to_owned(),
@@ -3060,7 +3125,7 @@ mod tests {
         let outcome = fire(&spec, &json!({}), "s1", None);
         assert!(outcome.fired);
         assert!(
-            !tokens.join("ops-call.exhausted").exists(),
+            !tokens.join("s-ops%00call.exhausted").exists(),
             "a fresh claim drops the stale exhaustion record"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3190,7 +3255,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ahe-claimid-{}", std::process::id()));
         let tokens = token_dir(&dir, "s1");
         std::fs::create_dir_all(&tokens).unwrap();
-        let token = tokens.join("ops-call.once");
+        let token = tokens.join("s-ops%00call.once");
         let identity = claim_identity();
         // The token records this delivery's claim line — finalization
         // proves custody by it.
@@ -3242,7 +3307,7 @@ mod tests {
         std::fs::write(&stale_state, "{}").unwrap();
         let stale_tokens = token_dir(&dir, "old");
         std::fs::create_dir_all(&stale_tokens).unwrap();
-        let stale_token = stale_tokens.join("ops-receipt.once");
+        let stale_token = stale_tokens.join("s-ops%00receipt.once");
         std::fs::write(&stale_token, "").unwrap();
         // The sweep's metadata pre-filter reads the token *directory's*
         // mtime as structural activity — a claim or a release bumps it —
@@ -3299,5 +3364,108 @@ mod tests {
             native_key(&harnesses::OPENCODE.surface, HookEvent::Idle),
             Some("session.idle")
         );
+    }
+    #[test]
+    fn a_prompt_reaction_is_only_supported_where_the_channel_carries_it() {
+        // Antigravity's PostToolUse accepts only `{}` — a prompt binding
+        // on it can never deliver, so planning reports unsupported
+        // instead of adapting a hook that fails on every delivery.
+        let bindings = vec![binding(
+            "recap",
+            HookEvent::PostToolUse,
+            Reaction::Prompt {
+                text: "summarize".to_owned(),
+            },
+        )];
+        let ag_plan =
+            plan("ops", "antigravity", &bindings, "$HOME/.local/state/ahe").expect("plan builds");
+        let entry = ag_plan
+            .report
+            .iter()
+            .find(|e| e.item == "lifecycle.recap")
+            .expect("report entry");
+        assert_eq!(entry.support, Support::Unsupported);
+        assert!(ag_plan.artifacts.is_empty());
+
+        // The same prompt on a channel that carries context lowers.
+        let claude_plan =
+            plan("ops", "claude", &bindings, "$HOME/.local/state/ahe").expect("plan builds");
+        let entry = claude_plan
+            .report
+            .iter()
+            .find(|e| e.item == "lifecycle.recap")
+            .expect("report entry");
+        assert_eq!(entry.support, Support::Native);
+    }
+
+    #[test]
+    fn guard_and_counter_identities_never_collide() {
+        let spec_of = |set: &str, name: &str| Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: set.to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: String::new(),
+            binding: binding(
+                name,
+                HookEvent::SessionEnd,
+                Reaction::Command {
+                    command: "true".to_owned(),
+                },
+            ),
+        };
+        // ("a-b", "c") and ("a", "b-c") join ambiguously in every raw
+        // spelling — the encoded identities must stay distinct.
+        let ab_c = spec_of("a-b", "c");
+        let a_bc = spec_of("a", "b-c");
+        assert_ne!(token_base(&ab_c), token_base(&a_bc));
+        assert_ne!(ab_c.seen_key(), a_bc.seen_key());
+        assert_ne!(ab_c.fired_key(), a_bc.fired_key());
+        assert_ne!(ab_c.last_key(), a_bc.last_key());
+        // Dotted names collide in the dotted key join the same way.
+        let ab_c = spec_of("a.b", "c");
+        let a_bc = spec_of("a", "b.c");
+        assert_ne!(ab_c.seen_key(), a_bc.seen_key());
+        assert_ne!(token_base(&ab_c), token_base(&a_bc));
+        // Maximum-length names still fit one filename component.
+        let long = spec_of(&"s".repeat(128), &"b".repeat(128));
+        let base = token_base(&long);
+        assert!(base.len() <= 255, "{base}");
+        assert_eq!(base, token_base(&long), "stable encoding");
+        let other = spec_of(&"s".repeat(128), &"c".repeat(128));
+        assert_ne!(base, token_base(&other));
+        // spec paths encode the same way: distinct triples, bounded name.
+        let p1 = spec_path("a-b", "claude", &spec_of("a-b", "c").binding);
+        let p2 = spec_path("a", "claude", &spec_of("a", "b-c").binding);
+        assert_ne!(p1, p2);
+        let name = p1.rsplit('/').next().unwrap();
+        assert!(name.len() <= 255, "{name}");
+    }
+
+    #[test]
+    fn a_guarded_request_id_is_session_scoped_and_retry_stable() {
+        let spec = Spec {
+            schema: SPEC_SCHEMA.to_owned(),
+            set: "ops".to_owned(),
+            harness: "claude".to_owned(),
+            state_dir: String::new(),
+            binding: binding(
+                "call",
+                HookEvent::SessionEnd,
+                Reaction::Command {
+                    command: "true".to_owned(),
+                },
+            ),
+        };
+        let slot = Path::new("/tokens/s-a/s-ops%00call.1");
+        let s1 = request_id(Some(slot), "s1", &spec);
+        // Same slot, same session: a retried dispatch reuses the id.
+        assert_eq!(s1, request_id(Some(slot), "s1", &spec));
+        // Same slot under another session: the ids cannot collapse.
+        assert_ne!(s1, request_id(Some(slot), "s2", &spec));
+        // An unbounded delivery mints a fresh id each fire.
+        let e1 = request_id(None, "s1", &spec);
+        let e2 = request_id(None, "s1", &spec);
+        assert_ne!(e1, e2);
+        assert!(e1.starts_with(token_base(&spec).as_str()));
     }
 }

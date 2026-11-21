@@ -98,9 +98,8 @@ pub const COMMAND_CODE: Harness = Harness {
 
 // `~/.copilot/hooks/*.json` — one versioned flat bundle per file with
 // `{type:"command",bash,timeoutSec}` entries (GitHub Copilot hooks reference,
-// reviewed 2026-11-18). `agentStop` is the per-turn stop event; `PostCompaction`
-// has no native counterpart (Copilot fires only `preCompact`) and reports
-// unsupported.
+// reviewed 2026-11-18). `agentStop` is the per-turn stop event; Copilot's
+// compaction point is `preCompact` — there is no post-compaction event.
 pub const COPILOT: Harness = Harness {
     surface: HookSurface::FlatBundle {
         dir: ".copilot/hooks",
@@ -115,6 +114,7 @@ pub const COPILOT: Harness = Harness {
             (HookEvent::SubagentStop, "subagentStop"),
             (HookEvent::PermissionRequest, "permissionRequest"),
             (HookEvent::Notification, "notification"),
+            (HookEvent::PreCompaction, "preCompact"),
         ],
     },
     config_path: "{home}/.copilot/hooks/*.json",

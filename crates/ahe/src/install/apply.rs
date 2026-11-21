@@ -134,12 +134,12 @@ impl std::error::Error for ApplyError {
 /// `relative` is kept (not the resolved absolute path) so rollback
 /// re-resolves under the same confinement — a component swapped for a
 /// symlink mid-apply cannot steer the restore outside `root`.
-struct Applied {
-    relative: PathBuf,
-    original: Option<String>,
+pub(crate) struct Applied {
+    pub(crate) relative: PathBuf,
+    pub(crate) original: Option<String>,
     /// The bytes this attempt wrote — a restore may only replace a file
     /// that still holds exactly them.
-    written: String,
+    pub(crate) written: String,
 }
 
 /// The pre-captured state of one artifact's target — the bytes plus the
@@ -174,18 +174,22 @@ pub(crate) fn prepare_targets(root: &Path, plan: &InstallationPlan) -> Vec<Prepa
 /// Apply every artifact under `root`, restoring already-written files if a
 /// later artifact fails.
 pub fn apply_plan(root: &Path, plan: &InstallationPlan) -> Result<ApplyReport, ApplyError> {
-    apply_plan_prepared(root, plan, &[])
+    apply_plan_prepared(root, plan, &[], &mut |_| Ok(()))
 }
 
 /// [`apply_plan`] over targets [`prepare_targets`] already read: while a
 /// target still matches the prepared bytes the parsed document is reused
 /// instead of parsing the whole host configuration a second time; a
 /// target that changed since is re-read and re-parsed, so concurrent
-/// edits keep the same protection they always had.
+/// edits keep the same protection they always had. `on_applied` runs
+/// after each successful write, before the next one — the caller's
+/// durable per-artifact evidence — and a refusal rolls the apply back
+/// like a failed write.
 pub(crate) fn apply_plan_prepared(
     root: &Path,
     plan: &InstallationPlan,
     prepared: &[PreparedTarget],
+    on_applied: &mut dyn FnMut(&Applied) -> io::Result<()>,
 ) -> Result<ApplyReport, ApplyError> {
     // Authorization precedes every mutation: all targets must resolve
     // inside the install's own catalog before a directory is created or
@@ -287,6 +291,16 @@ pub(crate) fn apply_plan_prepared(
             original: existing,
             written: desired,
         });
+        if let Err(source) = on_applied(applied.last().expect("pushed")) {
+            return Err(rollback(
+                root,
+                ApplyError::Write {
+                    path: path.clone(),
+                    source,
+                },
+                &applied,
+            ));
+        }
         report.changed.push(path);
     }
     report.originals = applied

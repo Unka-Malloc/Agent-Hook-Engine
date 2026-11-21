@@ -23,7 +23,7 @@
 use super::apply::{
     apply_plan_prepared, list_confined, parse_document, prepare_targets, read_confined,
     read_stat_confined, remove_confined, remove_dir_confined, render_document,
-    with_trailing_newline, write_confined, PreparedTarget,
+    with_trailing_newline, write_confined, Applied, PreparedTarget,
 };
 use super::{
     adapt, harnesses, scope_relative, Artifact, HookDecl, HookSurface, InstallationPlan,
@@ -246,8 +246,13 @@ fn conflicts_for(
             };
             claimed = true;
             match (&artifact.mode, &recorded.mode) {
-                (WriteMode::JsonMerge { .. }, WriteMode::JsonMerge { .. }) => {
-                    if fragments_overlap(&artifact.content, &recorded.fragment) {
+                (WriteMode::JsonMerge { at: at_new }, WriteMode::JsonMerge { at: at_recorded }) => {
+                    if merge_writes_overlap(
+                        at_new,
+                        &artifact.content,
+                        at_recorded,
+                        &recorded.fragment,
+                    ) {
                         conflicts.push(BundleConflict::SharedEntries {
                             path: path.clone(),
                             owner: ledger.name.clone(),
@@ -287,16 +292,48 @@ fn conflicts_for(
     conflicts
 }
 
-/// Whether two merge fragments claim any of the same entries — recursive
-/// for objects, membership for arrays, equality for scalars.
-fn fragments_overlap(a: &str, b: &str) -> bool {
+/// Whether two JsonMerge writes claim the same effective slot. The merge
+/// paths are part of the write: equal paths compare fragments directly,
+/// a path that extends the other lands inside the ancestor fragment's
+/// subtree, and divergent paths never touch.
+fn merge_writes_overlap(at_a: &str, frag_a: &str, at_b: &str, frag_b: &str) -> bool {
     let (Ok(a), Ok(b)) = (
-        serde_json::from_str::<Value>(a),
-        serde_json::from_str::<Value>(b),
+        serde_json::from_str::<Value>(frag_a),
+        serde_json::from_str::<Value>(frag_b),
     ) else {
         return false;
     };
-    values_overlap(&a, &b)
+    let path_a: Vec<&str> = at_a.split('.').filter(|s| !s.is_empty()).collect();
+    let path_b: Vec<&str> = at_b.split('.').filter(|s| !s.is_empty()).collect();
+    let common = path_a
+        .iter()
+        .zip(&path_b)
+        .take_while(|(x, y)| x == y)
+        .count();
+    if common < path_a.len() && common < path_b.len() {
+        return false;
+    }
+    // One path extends the other. Descend the ancestor fragment by the
+    // extra segments: a missing key means the ancestor write never
+    // reaches this subtree, a non-object midway means it replaces the
+    // whole subtree — and landing on a value compares it against the
+    // descendant fragment.
+    let (ancestor, extra, descendant) = if path_a.len() <= path_b.len() {
+        (&a, &path_b[common..], &b)
+    } else {
+        (&b, &path_a[common..], &a)
+    };
+    let mut slot = ancestor;
+    for segment in extra {
+        match slot {
+            Value::Object(map) => match map.get(*segment) {
+                Some(next) => slot = next,
+                None => return false,
+            },
+            _ => return true,
+        }
+    }
+    values_overlap(slot, descendant)
 }
 
 fn values_overlap(a: &Value, b: &Value) -> bool {
@@ -306,7 +343,9 @@ fn values_overlap(a: &Value, b: &Value) -> bool {
                 .is_some_and(|other| values_overlap(value, other))
         }),
         (Value::Array(la), Value::Array(lb)) => la.iter().any(|item| lb.contains(item)),
-        _ => a == b,
+        // Two writes landing on the same scalar (or differently-typed)
+        // slot both replace it — they conflict regardless of the values.
+        _ => true,
     }
 }
 
@@ -958,7 +997,42 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
             ledger
         };
 
-        let apply = match apply_plan_prepared(root, &plan, &states) {
+        // Durable per-write evidence: each artifact the apply lands is
+        // recorded into the pending record before the next write, so a
+        // crash mid-apply leaves ownership marks an uninstall (or the
+        // resuming install) can act on instead of an all-`Unknown`
+        // record that preserves a hook it cannot prove it wrote. The
+        // committed ledger of a reinstall carries its own durable
+        // evidence and is reconciled at commit; it needs no pending
+        // shadow. A persist failure rolls the apply back like a write
+        // failure — unrecorded writes are exactly what this closes.
+        let persist_evidence = !reinstalled;
+        let mut on_applied = |applied: &Applied| -> io::Result<()> {
+            if !persist_evidence {
+                return Ok(());
+            }
+            let Some(record) = ledger
+                .artifacts
+                .iter_mut()
+                .find(|a| a.path == applied.relative.to_string_lossy())
+            else {
+                return Ok(());
+            };
+            record.applied = Some(AppliedOwnership::Written);
+            let doc = applied
+                .original
+                .as_deref()
+                .and_then(|text| parse_document(text).ok());
+            record.contributions = contributions(
+                &record.mode,
+                &record.fragment,
+                applied.original.as_deref(),
+                doc.as_ref(),
+            );
+            record.original = applied.original.clone();
+            write_confined(root, &pending_relative(&bundle.name), &ledger_text(&ledger))
+        };
+        let apply = match apply_plan_prepared(root, &plan, &states, &mut on_applied) {
             // The registered baseline drifted between read and apply —
             // drift itself rolls back what this attempt wrote, so a
             // bounded re-check and re-register can retry cleanly.
@@ -984,8 +1058,13 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                 // crash and the retry sit inside the parked record's
                 // contribution list but were never the engine's —
                 // recompute against the bytes this attempt found so
-                // uninstall removes our additions, not theirs.
-                if resume {
+                // uninstall removes our additions, not theirs. The same
+                // baseline serves a reinstall: a hook the first install
+                // found already present recorded an empty contribution,
+                // so the rewrite's newly owned changes must be added —
+                // unioned onto the evidence earlier writes proved, not
+                // replacing it — or uninstall leaves the hook behind.
+                if resume || reinstalled {
                     let relative = PathBuf::from(&artifact.path);
                     if let Some((_, original, _)) = apply
                         .originals
@@ -995,20 +1074,29 @@ pub fn install_bundle(root: &Path, bundle: &Bundle) -> Result<InstallReport, Ins
                         let doc = original
                             .as_deref()
                             .and_then(|text| parse_document(text).ok());
-                        artifact.contributions = contributions(
+                        let owned = contributions(
                             &artifact.mode,
                             &artifact.fragment,
                             original.as_deref(),
                             doc.as_ref(),
                         );
-                        // The parked attempt's recorded original is stale
-                        // once a retry proved *it* wrote the file: bytes
-                        // merged between the attempts (a user's edit)
-                        // belong to the retry's baseline, and restoring
-                        // the parked original would erase them. The
-                        // pre-write state this attempt observed is the
-                        // effective original uninstall restores.
-                        artifact.original = original.clone();
+                        if resume {
+                            artifact.contributions = owned;
+                            // The parked attempt's recorded original is
+                            // stale once a retry proved *it* wrote the
+                            // file: bytes merged between the attempts (a
+                            // user's edit) belong to the retry's baseline,
+                            // and restoring the parked original would
+                            // erase them.
+                            artifact.original = original.clone();
+                        } else {
+                            // A reinstall keeps the first install's
+                            // baseline — the restore anchor for the whole
+                            // continuous install — and only unions in the
+                            // changes this rewrite demonstrably owned.
+                            artifact.contributions =
+                                union_contributions(&artifact.contributions, owned.as_ref());
+                        }
                     }
                 }
                 Some(AppliedOwnership::Written)
@@ -1145,6 +1233,42 @@ fn lookup_at<'v>(doc: &'v Value, at: &str) -> Option<&'v Value> {
         node = node.as_object()?.get(segment)?;
     }
     Some(node)
+}
+
+/// Merge two recorded contribution sets — the ownership an earlier write
+/// proved plus the additions a later attempt demonstrably made. Objects
+/// union key-wise, arrays union by membership; where the sets disagree
+/// on a slot's shape the newer evidence stands.
+fn union_contributions(established: &Option<Value>, added: Option<&Value>) -> Option<Value> {
+    fn union(a: &Value, b: &Value) -> Value {
+        match (a, b) {
+            (Value::Object(ma), Value::Object(mb)) => {
+                let mut merged = ma.clone();
+                for (key, value) in mb {
+                    merged
+                        .entry(key.clone())
+                        .and_modify(|existing| *existing = union(existing, value))
+                        .or_insert_with(|| value.clone());
+                }
+                Value::Object(merged)
+            }
+            (Value::Array(la), Value::Array(lb)) => {
+                let mut merged = la.clone();
+                for item in lb {
+                    if !merged.contains(item) {
+                        merged.push(item.clone());
+                    }
+                }
+                Value::Array(merged)
+            }
+            (_, b) => b.clone(),
+        }
+    }
+    match (established, added) {
+        (Some(a), Some(b)) => Some(union(a, b)),
+        (a, None) => a.clone(),
+        (None, b) => b.cloned(),
+    }
 }
 
 /// What of `fragment` the merge added on top of `original` — `None` when

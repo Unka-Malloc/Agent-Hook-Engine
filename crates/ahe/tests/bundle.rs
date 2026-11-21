@@ -1087,3 +1087,145 @@ fn a_redirected_ledger_directory_reads_and_writes_nothing() {
         "{error}"
     );
 }
+
+#[test]
+fn a_reinstalled_bundle_records_the_hooks_it_wrote_back() {
+    // The host already carried the hook at first install — the merge
+    // contributed nothing, so the record proves no ownership. The user
+    // then removes the entry; the reinstall writes it back and must
+    // record that newly owned contribution, or uninstall preserves a
+    // hook the bundle demonstrably added.
+    let home = TempHome::new("reinstall-owned");
+    home.write(
+        ".claude/settings.json",
+        "{\n  \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"a.sh\"}]}]}\n}\n",
+    );
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("first install");
+    let ledger: serde_json::Value =
+        serde_json::from_str(&home.read(".ahe/bundles/a4aa-core.json")).unwrap();
+    assert_eq!(
+        ledger["artifacts"][0]["contributions"],
+        serde_json::json!({}),
+        "already-carried entries contribute nothing"
+    );
+
+    home.write(".claude/settings.json", "{\n  \"hooks\": {}\n}\n");
+    install_bundle(home.path(), &bundle).expect("reinstall");
+    assert!(home.read(".claude/settings.json").contains("a.sh"));
+    let ledger: serde_json::Value =
+        serde_json::from_str(&home.read(".ahe/bundles/a4aa-core.json")).unwrap();
+    assert!(
+        ledger["artifacts"][0]["contributions"]
+            .to_string()
+            .contains("a.sh"),
+        "reinstall records the contribution it wrote back: {ledger}"
+    );
+
+    uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    assert!(
+        !home.read(".claude/settings.json").contains("a.sh"),
+        "uninstall removes the hook the reinstall owned: {}",
+        home.read(".claude/settings.json")
+    );
+}
+
+#[test]
+fn a_crashed_install_keeps_the_evidence_it_recorded() {
+    // A genuine pending record mid-apply: the first artifact's write
+    // landed and was persisted (`applied: "written"` with its baseline)
+    // before the crash — uninstall restores it rather than preserving a
+    // hook it can prove the engine wrote.
+    let home = TempHome::new("crash-evidence");
+    let bundle = bundle(
+        "a4aa-core",
+        &["claude"],
+        vec![hook(HookEvent::Stop, "a.sh")],
+    );
+    install_bundle(home.path(), &bundle).expect("install");
+    let committed = home.path().join(".ahe/bundles/a4aa-core.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&committed).unwrap()).unwrap();
+    // The pending record as the per-write persist leaves it: the write
+    // is proven, the merge contribution recorded, the baseline observed.
+    record["artifacts"][0]["applied"] = serde_json::json!("written");
+    record["artifacts"][0]["original"] = serde_json::Value::Null;
+    fs::create_dir_all(home.path().join(".ahe/pending")).unwrap();
+    fs::rename(&committed, home.path().join(".ahe/pending/a4aa-core.json")).unwrap();
+    home.write_engine(
+        ".ahe/pending/a4aa-core.json",
+        &serde_json::to_string_pretty(&record).unwrap(),
+    );
+
+    let report = uninstall_bundle(home.path(), "a4aa-core").expect("uninstall");
+    // The recorded baseline said the file did not exist — restore
+    // removes the engine's write outright.
+    assert_eq!(report.removed.len(), 1);
+    assert!(report.ledger_removed);
+    assert!(!home.exists(".claude/settings.json"));
+    assert!(!home.exists(".ahe"));
+}
+
+#[test]
+fn a_merge_rewriting_the_same_slot_conflicts() {
+    // Two bundles writing different values into one scalar slot cannot
+    // coexist — uninstalling either would restore the other's removed
+    // write. The conflict is about the effective slot, not the values.
+    let home = TempHome::new("slot-rewrite");
+    let mut first = bundle(
+        "first",
+        &["claude"],
+        vec![hook(HookEvent::SessionStart, "s.sh")],
+    );
+    first.artifacts = vec![Artifact {
+        path: PathBuf::from("conflict.json"),
+        content: "{\"enabled\":true}".to_owned(),
+        mode: WriteMode::JsonMerge {
+            at: "hooks".to_owned(),
+        },
+    }];
+    install_bundle(home.path(), &first).expect("first install");
+
+    let mut second = bundle(
+        "second",
+        &["claude"],
+        vec![hook(HookEvent::SessionStart, "t.sh")],
+    );
+    second.artifacts = vec![Artifact {
+        path: PathBuf::from("conflict.json"),
+        content: "{\"enabled\":false}".to_owned(),
+        mode: WriteMode::JsonMerge {
+            at: "hooks".to_owned(),
+        },
+    }];
+    let error = install_bundle(home.path(), &second).expect_err("same slot must refuse");
+    let InstallError::Conflicts(conflicts) = error else {
+        panic!("expected conflicts, got {error}");
+    };
+    assert!(
+        conflicts.contains(&BundleConflict::SharedEntries {
+            path: home.path().join("conflict.json"),
+            owner: "first".to_owned(),
+        }),
+        "{conflicts:?}"
+    );
+
+    // An ancestor merge that carries the subtree the first bundle owns
+    // collides the same way.
+    let mut ancestor = bundle(
+        "third",
+        &["claude"],
+        vec![hook(HookEvent::SessionStart, "u.sh")],
+    );
+    ancestor.artifacts = vec![Artifact {
+        path: PathBuf::from("conflict.json"),
+        content: "{\"hooks\":{\"enabled\":null}}".to_owned(),
+        mode: WriteMode::JsonMerge { at: String::new() },
+    }];
+    let error = install_bundle(home.path(), &ancestor).expect_err("ancestor must refuse");
+    assert!(matches!(error, InstallError::Conflicts(_)), "{error}");
+}

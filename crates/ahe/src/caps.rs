@@ -86,7 +86,25 @@ pub const HARNESSES: &[&str] = &[
     "opencode",
     "antigravity",
     "dsh",
+    "copilot",
     "commandcode",
+];
+
+// Copilot: documented flat-bundle events — the eleven natives the
+// `.copilot/hooks` adapter writes (GitHub Copilot hooks reference,
+// reviewed 2026-11-18). The response contract is unprobed.
+const COPILOT_EVENTS: &[(HookEvent, Support)] = &[
+    (HookEvent::SessionStart, S),
+    (HookEvent::SessionEnd, S),
+    (HookEvent::UserPromptSubmit, S),
+    (HookEvent::PreToolUse, S),
+    (HookEvent::PostToolUse, S),
+    (HookEvent::Stop, S),
+    (HookEvent::SubagentStart, S),
+    (HookEvent::SubagentStop, S),
+    (HookEvent::PermissionRequest, S),
+    (HookEvent::Notification, S),
+    (HookEvent::PreCompaction, S),
 ];
 
 /// The documented PermissionRequest verdict channel —
@@ -392,6 +410,17 @@ pub fn capabilities(harness: &str) -> Option<HarnessCaps> {
             // No hook surface at all: the capability declaration says so
             // explicitly instead of implying deficiency by absence.
             scope: ScopeCaps { tool: X, args: X },
+        },
+        "copilot" => HarnessCaps {
+            family: "generic",
+            events: COPILOT_EVENTS,
+            // The flat bundle's response contract is unprobed — every
+            // action kind refuses rather than guessing a verdict shape.
+            actions: &[],
+            verdict_events: &[],
+            event_names: &[],
+            payload_fields: &[],
+            scope: ScopeCaps { tool: U, args: U },
         },
         "commandcode" => HarnessCaps {
             family: "generic",

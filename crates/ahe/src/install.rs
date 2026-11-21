@@ -667,19 +667,48 @@ fn pi_extension_body(emitted: &[(&str, &HookDecl)]) -> String {
 }
 
 /// OpenCode plugin body: one event dispatcher per admitted hook, same
-/// fail-open diagnostic contract as [`pi_extension_body`].
+/// fail-open diagnostic contract as [`pi_extension_body`]. The
+/// `tool.execute.*` points are not delivered through the generic `event`
+/// callback — OpenCode V1 invokes them as top-level plugin callbacks
+/// with their own `(input, output)` signature, so each is generated as
+/// its own callback that forwards the merged tool payload.
 fn opencode_plugin_body(emitted: &[(&str, &HookDecl)]) -> String {
     let mut body = String::from("// @a4aa-managed\nimport { spawn } from 'node:child_process';\n");
     body.push_str(OBSERVER_RUNNER);
     body.push_str("export const a4aaHooks = async () => ({\n  event: async ({ event }) => {\n");
     for (event, hook) in emitted {
+        if event.starts_with("tool.execute.") {
+            continue;
+        }
         let command = serde_json::to_string(&hook.command).unwrap_or_default();
         let timeout = observer_timeout_ms(hook);
         body.push_str(&format!(
             "    if (event.type === '{event}') {{ await a4aaObserve({command}, {timeout}, '{event}', event) }}\n"
         ));
     }
-    body.push_str("  },\n})\n");
+    body.push_str("  },\n");
+    for event in ["tool.execute.before", "tool.execute.after"] {
+        let hooks: Vec<&&HookDecl> = emitted
+            .iter()
+            .filter(|(e, _)| *e == event)
+            .map(|(_, hook)| hook)
+            .collect();
+        if hooks.is_empty() {
+            continue;
+        }
+        body.push_str(&format!(
+            "  '{event}': async (input, output) => {{\n    const a4aaInput = {{ ...(input ?? {{}}), ...(output ?? {{}}) }};\n"
+        ));
+        for hook in hooks {
+            let command = serde_json::to_string(&hook.command).unwrap_or_default();
+            let timeout = observer_timeout_ms(hook);
+            body.push_str(&format!(
+                "    await a4aaObserve({command}, {timeout}, '{event}', a4aaInput);\n"
+            ));
+        }
+        body.push_str("  },\n");
+    }
+    body.push_str("})\n");
     body
 }
 

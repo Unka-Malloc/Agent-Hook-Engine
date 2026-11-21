@@ -151,8 +151,9 @@ fn full_lifecycle_pushdown_binds_arbitrary_reactions() {
     assert!(once.contains("ahe fire --binding"));
 
     // The written spec is exactly what `ahe fire` consumes.
-    let spec: Spec = serde_json::from_str(&home.read(".ahe/lifecycle/kit-claude-on-end.json"))
-        .expect("installed spec parses");
+    let spec: Spec =
+        serde_json::from_str(&home.read(".ahe/lifecycle/s-kit%00claude%00on-end.json"))
+            .expect("installed spec parses");
     assert_eq!(spec.schema, lifecycle::SPEC_SCHEMA);
     assert!(matches!(spec.binding.reaction, Reaction::Command { .. }));
 }
@@ -305,7 +306,7 @@ fn bundle_install_and_uninstall_cover_spec_artifacts() {
         .expect("validated bindings lower into a bundle");
     let report = install_bundle(home.path(), &bundle).expect("installs");
     assert!(!report.reinstalled);
-    assert!(home.exists(".ahe/lifecycle/kit-cursor-on-turn.json"));
+    assert!(home.exists(".ahe/lifecycle/s-kit%00cursor%00on-turn.json"));
     assert!(home.read(".cursor/hooks.json").contains("\"stop\""));
     assert!(home.exists(".ahe/bundles/kit.json"));
 
@@ -313,7 +314,7 @@ fn bundle_install_and_uninstall_cover_spec_artifacts() {
     let again = install_bundle(home.path(), &bundle).expect("reinstall");
     assert!(again.reinstalled);
     uninstall_bundle(home.path(), "kit").expect("uninstall");
-    assert!(!home.exists(".ahe/lifecycle/kit-cursor-on-turn.json"));
+    assert!(!home.exists(".ahe/lifecycle/s-kit%00cursor%00on-turn.json"));
     // The store file was created by the install — it is removed outright.
     assert!(!home.exists(".cursor/hooks.json"));
     assert!(!home.exists(".ahe/bundles/kit.json"));

@@ -65,6 +65,24 @@ fn arg(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+/// A value-taking option without its argument must not degrade to
+/// "flag absent" — a trailing `--scopes` would otherwise run the guard
+/// without the rules the invocation asked it to enforce. Rejects the
+/// optional value flags when they land last or are followed by another
+/// flag, and fires before any evaluation.
+fn reject_missing_option_values(args: &[String]) {
+    const VALUE_FLAGS: &[&str] = &["--scopes", "--timeout-ms", "--verdict", "--session"];
+    for (i, a) in args.iter().enumerate() {
+        if VALUE_FLAGS.contains(&a.as_str())
+            && (i + 1 == args.len() || args[i + 1].starts_with("--"))
+        {
+            eprintln!("{a} requires a value");
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn stdin_payload() -> Value {
     let mut stdin = String::new();
     std::io::stdin().read_to_string(&mut stdin).unwrap_or(0);
@@ -80,6 +98,7 @@ fn stdin_payload() -> Value {
 /// the resulting contract. Invocation errors exit 2; a guarded or failed
 /// delivery is a fail-open `{}` with diagnostics on stderr.
 fn fire(args: &[String]) -> ! {
+    reject_missing_option_values(args);
     let Some(binding_path) = arg(args, "--binding") else {
         eprintln!("missing required --binding");
         eprintln!("{USAGE}");
@@ -513,7 +532,7 @@ struct Deny<'a> {
 /// violation. A host surface that cannot express a denial falls back to
 /// `{}` + exit 2; the documented fail-closed guard treats a nonzero exit
 /// as deny.
-fn deny(d: &Deny<'_>, reason: &str, mut violations: Vec<String>) -> ! {
+fn deny(d: &Deny<'_>, reason: &str, mut violations: Vec<String>, timed_out: bool) -> ! {
     violations.push(format!("fail-closed: {reason}"));
     for v in &violations {
         eprintln!("violation: {v}");
@@ -522,6 +541,7 @@ fn deny(d: &Deny<'_>, reason: &str, mut violations: Vec<String>) -> ! {
         decision: Decision::Block,
         reasons: vec![reason.to_string()],
         violations,
+        timed_out,
         ..Default::default()
     };
     match emit(d.harness, d.event, &rsp) {
@@ -572,6 +592,7 @@ fn main() {
             std::process::exit(2);
         }
     }
+    reject_missing_option_values(&args);
     let (Some(prog_path), Some(harness), Some(event_s), Some(dir)) = (
         arg(&args, "--program"),
         arg(&args, "--harness"),
@@ -625,6 +646,7 @@ fn main() {
                 &deny_ctx,
                 "guard program is unreadable",
                 vec![format!("{e}")],
+                false,
             );
         }
         eprintln!("cannot read {prog_path}: {e}");
@@ -637,6 +659,7 @@ fn main() {
                     &deny_ctx,
                     "guard program does not parse",
                     vec![format!("{e}")],
+                    false,
                 );
             }
             eprintln!("program {prog_path} does not parse: {e}");
@@ -673,6 +696,7 @@ fn main() {
             &deny_ctx,
             "guard program failed static checks",
             check_errors,
+            false,
         );
     }
 
@@ -689,7 +713,12 @@ fn main() {
             eprintln!("violation: {v}");
         }
         if fail_closed {
-            deny(&deny_ctx, "guard evaluation timed out", rsp.violations);
+            deny(
+                &deny_ctx,
+                "guard evaluation timed out",
+                rsp.violations,
+                true,
+            );
         }
         eprintln!("invocation timeout: fail-open; no state or effects committed");
         println!("{{}}");
@@ -767,7 +796,12 @@ fn main() {
     // and it lands before any state commit, journal write, spawn or
     // contract reaches the wire.
     if fail_closed && !rsp.violations.is_empty() {
-        deny(&deny_ctx, "guard evaluation failed", rsp.violations.clone());
+        deny(
+            &deny_ctx,
+            "guard evaluation failed",
+            rsp.violations.clone(),
+            false,
+        );
     }
 
     // Emit first: if the host cannot express the response, nothing commits —
@@ -797,6 +831,7 @@ fn main() {
                     &deny_ctx,
                     "required review could not reach the host's decision channel",
                     rsp.violations,
+                    false,
                 );
             }
             if fail_closed {
@@ -804,6 +839,7 @@ fn main() {
                     &deny_ctx,
                     "guard response could not be emitted by the host",
                     rsp.violations,
+                    false,
                 );
             }
             println!("{{}}");

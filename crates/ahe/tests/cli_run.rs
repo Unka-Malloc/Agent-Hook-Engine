@@ -320,11 +320,20 @@ fn fail_closed_denies_a_timed_out_guard() {
         args.extend_from_slice(extra);
         ahe(&args, r#"{"session_id":"s1"}"#)
     };
-    let (code, stdout, _stderr) = run(&["--fail-closed"]);
+    let verdict_path = dir.join("verdict.json");
+    let (code, stdout, _stderr) =
+        run(&["--fail-closed", "--verdict", verdict_path.to_str().unwrap()]);
     assert_eq!(code, 0);
     let contract: serde_json::Value =
         serde_json::from_str(stdout.trim()).expect("stdout is a contract");
     assert_eq!(contract["decision"], "block", "stdout: {stdout}");
+    // The denial is a timeout denial — the structured verdict keeps the
+    // flag the wire contract cannot carry.
+    let verdict: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&verdict_path).unwrap())
+            .expect("verdict file parses");
+    assert_eq!(verdict["timed_out"], true, "verdict: {verdict}");
+    assert_eq!(verdict["timeout_ms"], 150, "verdict: {verdict}");
     let (code, stdout, _stderr) = run(&[]);
     assert_eq!(code, 0);
     assert_eq!(stdout.trim(), "{}", "observational mode stays fail-open");
@@ -421,5 +430,55 @@ fn read_only_events_do_not_rewrite_session_state() {
         second.modified().unwrap(),
         "a read-only event rewrote the checkpoint file"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_value_option_without_its_argument_is_an_invocation_error() {
+    // A trailing --scopes must not degrade to "flag absent" and run the
+    // guard without the rules it was asked to enforce.
+    let dir = std::env::temp_dir().join(format!("ahe-it-missarg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("program.json");
+    std::fs::write(&program, r#"{"name":"t","handlers":[]}"#).unwrap();
+    for flag in ["--scopes", "--timeout-ms", "--verdict", "--session"] {
+        let (code, _stdout, stderr) = ahe(
+            &[
+                "run",
+                "--program",
+                program.to_str().unwrap(),
+                "--harness",
+                "devin",
+                "--event",
+                "stop",
+                "--state-dir",
+                dir.join("state").to_str().unwrap(),
+                flag,
+            ],
+            r#"{"session_id":"s1"}"#,
+        );
+        assert_eq!(code, 2, "{flag} silently accepted");
+        assert!(stderr.contains("requires a value"), "{flag}: {stderr}");
+    }
+    // The same boundary holds when another flag follows — the option is
+    // missing its argument, not taking the next flag as one.
+    let (code, _stdout, stderr) = ahe(
+        &[
+            "run",
+            "--program",
+            program.to_str().unwrap(),
+            "--harness",
+            "devin",
+            "--event",
+            "stop",
+            "--state-dir",
+            dir.join("state").to_str().unwrap(),
+            "--session",
+            "--fail-closed",
+        ],
+        r#"{"session_id":"s1"}"#,
+    );
+    assert_eq!(code, 2, "--session followed by a flag");
+    assert!(stderr.contains("requires a value"), "stderr: {stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -832,6 +832,34 @@ const COMMAND_CODE_SHEET: HarnessSheet = HarnessSheet {
     renamed: &[],
 };
 
+// GitHub Copilot — versioned flat bundles under `~/.copilot/hooks`, one
+// command entry per event (GitHub Copilot hooks reference, reviewed
+// 2026-11-18). camelCase event keys select the camelCase payload format,
+// whose documented common field is `hookEventName`; fields beyond that
+// are unprobed, so the sheet claims none.
+const COPILOT_SHEET: HarnessSheet = HarnessSheet {
+    harness: "copilot",
+    source: "GitHub Copilot hooks reference — ~/.copilot/hooks/*.json flat bundles",
+    reviewed: "2026-11-18",
+    key_owner: KeyOwner::Installation,
+    envelope: &["hookEventName"],
+    events: &[
+        ev!(SessionStart, "sessionStart", ["hookEventName"]),
+        ev!(SessionEnd, "sessionEnd", ["hookEventName"]),
+        ev!(UserPromptSubmit, "userPromptSubmitted", ["hookEventName"]),
+        ev!(PreToolUse, "preToolUse", ["hookEventName"]),
+        ev!(PostToolUse, "postToolUse", ["hookEventName"]),
+        ev!(Stop, "agentStop", ["hookEventName"]),
+        ev!(SubagentStart, "subagentStart", ["hookEventName"]),
+        ev!(SubagentStop, "subagentStop", ["hookEventName"]),
+        ev!(PermissionRequest, "permissionRequest", ["hookEventName"]),
+        ev!(Notification, "notification", ["hookEventName"]),
+        ev!(PreCompaction, "preCompact", ["hookEventName"]),
+    ],
+    caps_fields: &[],
+    renamed: &[],
+};
+
 static SHEETS: &[HarnessSheet] = &[
     DEVIN_SHEET,
     CLAUDE_SHEET,
@@ -840,6 +868,7 @@ static SHEETS: &[HarnessSheet] = &[
     KIMI_SHEET,
     OPENCODE_SHEET,
     ANTIGRAVITY_SHEET,
+    COPILOT_SHEET,
     COMMAND_CODE_SHEET,
 ];
 
@@ -1329,6 +1358,7 @@ fn install_harness(harness: &str) -> Option<harnesses::Harness> {
         "kimi" => harnesses::KIMI_CODE,
         "opencode" => harnesses::OPENCODE,
         "antigravity" => harnesses::ANTIGRAVITY,
+        "copilot" => harnesses::COPILOT,
         "commandcode" => harnesses::COMMAND_CODE,
         _ => return None,
     })

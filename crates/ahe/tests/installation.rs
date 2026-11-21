@@ -1028,3 +1028,46 @@ fn apply_plan_never_writes_through_a_planted_temp_symlink() {
     assert!(tmp.symlink_metadata().unwrap().file_type().is_symlink());
     assert_eq!(home.read("loot.json"), "{\"hooks\":{}}\n");
 }
+
+#[test]
+fn opencode_tool_hooks_are_native_top_level_callbacks() {
+    // OpenCode V1 does not route tool.execute.* through the generic
+    // `event` callback — the generated plugin must expose them as their
+    // own top-level callbacks with the native (input, output) signature.
+    for (harness, file) in [
+        (&harnesses::OPENCODE, ".config/opencode/plugins/a4aa.js"),
+        (&harnesses::KILO_CODE, ".config/kilo/plugin/a4aa.js"),
+    ] {
+        let plan = adapt(
+            &harness.surface,
+            &[
+                HookDecl {
+                    intent: HookIntent::Notify,
+                    ..hook(HookEvent::PreToolUse, "before.sh")
+                },
+                HookDecl {
+                    intent: HookIntent::Notify,
+                    ..hook(HookEvent::PostToolUse, "after.sh")
+                },
+            ],
+        );
+        let ext = plan
+            .artifacts
+            .iter()
+            .find(|a| a.path == std::path::Path::new(file))
+            .unwrap_or_else(|| panic!("{file} artifact"));
+        for event in ["tool.execute.before", "tool.execute.after"] {
+            assert!(
+                ext.content
+                    .contains(&format!("'{event}': async (input, output)")),
+                "{file} lacks a top-level {event} callback"
+            );
+            assert!(
+                !ext.content.contains(&format!("event.type === '{event}'")),
+                "{file} still routes {event} through the generic callback"
+            );
+        }
+        assert!(ext.content.contains("before.sh"), "{file}");
+        assert!(ext.content.contains("after.sh"), "{file}");
+    }
+}

@@ -22,6 +22,7 @@ const TARGET_HARNESSES: &[&str] = &[
     "kimi",
     "opencode",
     "antigravity",
+    "copilot",
     "commandcode",
 ];
 
@@ -166,6 +167,7 @@ fn installation_descriptors_only_use_reviewed_events() {
             "kimi" => &install::harnesses::KIMI_CODE,
             "opencode" => &install::harnesses::OPENCODE,
             "antigravity" => &install::harnesses::ANTIGRAVITY,
+            "copilot" => &install::harnesses::COPILOT,
             "commandcode" => &install::harnesses::COMMAND_CODE,
             _ => unreachable!(),
         };
