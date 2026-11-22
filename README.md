@@ -1,30 +1,10 @@
 # AHE — Agent Hook Engine
 
-A Rust runtime that turns agent lifecycle hooks into a domain-specific
-language. One hook definition is written once in the DSL; the engine maps it
-onto each agent harness's native hook surface (Devin, Claude Code, Codex,
-Cursor, Kimi, opencode, and hosts with no hook surface at all).
+Portable agent lifecycle hook runtime and DSL (`ahe`) that compiles one hook definition onto native hook surfaces across Devin, Claude Code, Codex, Cursor, Kimi, OpenCode, and hosts without native hook support.
 
-The primitive set is a **superset** of every harness's native mechanism —
-adaptation selects the subset each host can carry, and the capability matrix
-that falls out of that is the scoreboard for how well each harness exposes
-hooks. The design axioms and the complete formal specification (EBNF grammar,
-typing rules, big-step semantics, and proofs) live in
-[`docs/dsl-design.md`](docs/dsl-design.md).
+The DSL defines a **superset** of harness hook primitives, maps each rule onto what the target harness natively supports, and surfaces the resulting per-harness capability matrix cleanly. Complete grammar, typing rules, big-step semantics, and proofs live in [`docs/dsl-design.md`](docs/dsl-design.md).
 
-AHE owns hook declarations, installation planning, optional transactional
-installation writes and hook DSL lowering. A4AA consumes that installation
-contract and harness catalog while retaining Agent session driving and
-callbacks. The host writes returned installation artifacts (or delegates to
-`install::apply_plan`), executes Agent sessions and applies the capabilities
-its harness supports.
-
-Consume AHE through the Rust SDK or the per-event `ahe run` CLI; both share
-the runtime pipeline. The CLI persists session state but is not a resident
-NDJSON service. See [integration modes](docs/integration-modes.md) for the
-installation boundary, the CLI's diagnostic and fail-open behavior, and the
-structured `--verdict` document A4AA reads instead of guessing from exit
-codes.
+Consume AHE directly as a Rust crate (`ahe`) or per-event CLI (`ahe run` / `ahe fire`), or pair it with `a4aa` (`a4aa::hooks`) for host installation and `--verdict` integration. See [docs/integration-modes.md](docs/integration-modes.md) for embedding details, transactional `install::apply_plan` / `Bundle` management, and fail-open/fail-closed execution.
 
 ## Crate layout
 
@@ -162,12 +142,12 @@ on stderr, never a broken hook chain. `lifecycle::capabilities(harness)`
 reports per-event pushdown support plus a degradation fallback for points
 a store does not carry.
 
-## Run and verify
+## Verify
 
-```
+```sh
 scripts/verify.sh    # fmt + clippy + tests
 ```
 
-## Documentation
+## Documentation & License
 
-Entry point: [docs/README.md](docs/README.md).
+Entry point: [docs/README.md](docs/README.md). Licensed under **Apache-2.0**.

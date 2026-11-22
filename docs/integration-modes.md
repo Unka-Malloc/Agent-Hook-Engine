@@ -1,36 +1,28 @@
 # Integration modes
 
-The Rust SDK and per-event `ahe run` CLI share the model, checker,
-evaluator and emitter pipeline. A Rust host embeds the crate; other hosts
-can invoke the CLI once per lifecycle event with persistent session state.
-Installation planning is a separate contract, not runtime evaluation.
+Consume AHE through the Rust SDK or the per-event `ahe run` CLI; both share the same model, checker, evaluator, and emitter pipeline.
 
-The crate carries two distinct contracts — do not conflate them:
+AHE separates three distinct contracts:
 
 - **Runtime DSL** — a hook *program* written in the DSL
-  ([`dsl-design.md`](dsl-design.md)) is checked, evaluated per event and
-  lowered onto a harness's hook-output contract. Events are snake_case
-  (`ahe::HookEvent`); per-harness DSL support lives in `caps`.
-- **Installation** — a hook *command* is declared once
-  (`ahe::install::HookDecl`, kebab-case `install::HookEvent` — the same
-  19-point lifecycle union the DSL carries) and `install::adapt` lowers it
-  onto a harness's hook *store* (`install::HookSurface`, catalogued in
-  `install::harnesses`) as user-home-relative config/extension artifacts
-  plus a support report.
-- **Lifecycle bindings** — `ahe::lifecycle` sits on the installation
-  contract: a `Binding` pairs any union event with a caller `Reaction`
-  (`command`, `prompt`, `rpc`, `http`), an idempotent `Guard` and an
-  optional incremental `condition`. `lifecycle::plan` lowers a set into
-  spec artifacts (`ahe.lifecycle.v1` under `.ahe/lifecycle/`) plus `ahe
-  fire` store entries through `adapt`; `lifecycle::bundle` carries the
-  same lowering through `install::Bundle` so spec files ride the
-  install/uninstall ledger.
+  ([`dsl-design.md`](dsl-design.md)) is checked, evaluated per event, and
+  lowered onto a harness's hook-output contract (`ahe::HookEvent`, snake_case),
+  with runtime support tracked in `caps`.
+- **Installation** — a hook *command* (`ahe::install::HookDecl`, kebab-case
+  `install::HookEvent` across the 19-point lifecycle union) is lowered by
+  `install::adapt` for a harness's hook store (`install::HookSurface`,
+  catalogued in `install::harnesses`). The plan contains user-home-relative
+  config or extension artifacts and a support report.
+- **Lifecycle bindings** — `ahe::lifecycle` pairs any union event with a
+  caller `Reaction` (`command`, `prompt`, `rpc`, `http`), an idempotent `Guard`,
+  and an optional incremental `condition`, lowering via `lifecycle::plan` into
+  `ahe.lifecycle.v1` specs under `.ahe/lifecycle/` and `ahe fire` store
+  entries. `lifecycle::bundle` includes those specs and entries in the
+  installation ledger for install and uninstall.
 
-Installing a command is coverage of a store, not a claim that the harness
-enforces DSL actions — `caps` stays the only authority for runtime action
-support. `lifecycle::capabilities(harness)` is the analogous query for
-pushdown: one row per lifecycle event with the native store key or a
-degradation fallback when the point is not carried.
+Store-level installation (`install`) and runtime DSL action support (`caps`)
+are tracked independently; `lifecycle::capabilities(harness)` reports per-event
+pushdown coverage and degradation fallbacks.
 
 ## SDK — embed the crate
 
@@ -73,12 +65,11 @@ foreign post-install edits and stacked bundles are preserved otherwise —
 and is a no-op when the bundle is absent. Uninstall stacked bundles in
 reverse install order for byte-exact restoration of every step.
 
-Evaluation preserves program ordering, but environment, time, file and Run
-expressions depend on their declared inputs; it is not a pure function of
-the event. Run expressions may execute child processes during evaluation.
-The SDK host owns event delivery, durable `State` storage and execution of
-returned effects. AHE does not provide an Agent-session driver or credential
-custody; the host must authorize the program and its declared commands.
+Evaluation preserves program order. The `env`, `time`, `file`, and `run`
+expressions depend on their declared inputs, and `run` can spawn child
+processes. The SDK host owns event delivery, durable `State` storage, execution
+of returned effects, agent session driving, credential custody, and
+authorization for configured commands.
 
 ## Per-event CLI — ahe run
 
@@ -98,12 +89,7 @@ mounted deny still blocks an approving program; an unparseable scopes file
 is an invocation error (exit 2). Whether a harness can evaluate a
 dimension at all is declared per host in `caps::HarnessCaps::scope`.
 
-One process handles one lifecycle event: the program JSON on disk, the
-event payload on stdin, the harness's hook contract on stdout. It is not a
-resident NDJSON service or a stateless filter. Session
-state (checkpoints, counters, once-fences) persists under `--state-dir`
-keyed by `session_id`. Diagnostics go to stderr; the document on stdout is
-the contract.
+Each `ahe run` invocation handles one lifecycle event synchronously: reading the program JSON from disk, the event payload from stdin, persisting session state under `--state-dir` keyed by `session_id`, writing diagnostics to stderr, and printing the harness contract to stdout.
 
 `--timeout-ms N` (N > 0) is an optional evaluation wall-clock budget. It
 caps every `run` child by the remaining budget even when the step declared a
