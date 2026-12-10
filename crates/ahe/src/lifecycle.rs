@@ -1395,7 +1395,8 @@ const CURL_STDOUT_LIMIT: usize = 1024 * 1024;
 /// is the binding's declared host deadline — declared, the child and its
 /// tree are reclaimed past it (the request may already have left, so an
 /// expiry is `Uncertain`, not `NotDispatched`); undeclared, the transfer
-/// runs to completion. Failures classify the dispatch: resolve/connect/
+/// runs to completion unless the response exceeds the byte cap.
+/// Failures classify the dispatch: resolve/connect/
 /// TLS-setup errors mean nothing was sent, anything after the request
 /// could have left means the side effect is unknowable.
 fn run_curl(
@@ -1442,17 +1443,47 @@ fn run_curl(
         let _ = tx.send(read);
         Ok(())
     });
+    let overflowed = |read: &std::io::Result<Vec<u8>>| matches!(read, Ok(bytes) if bytes.len() > CURL_STDOUT_LIMIT);
     let t0 = std::time::Instant::now();
-    let status = match budget {
-        None => child.wait(),
-        Some(budget) => loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) if t0.elapsed() < budget => std::thread::sleep(Duration::from_millis(5)),
-                Ok(None) => break Err(std::io::Error::other("declared budget expired")),
-                Err(e) => break Err(e),
+    let mut stdout = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(e) => break Err(e),
+        }
+        let poll = Duration::from_millis(25);
+        let wait = match budget {
+            Some(budget) => {
+                let remaining = budget.saturating_sub(t0.elapsed());
+                if remaining.is_zero() {
+                    break Err(std::io::Error::other("declared budget expired"));
+                }
+                poll.min(remaining)
             }
-        },
+            None if stdout.is_some() => break child.wait(),
+            None => poll,
+        };
+        if stdout.is_some() {
+            std::thread::sleep(wait);
+            continue;
+        }
+        match rx.recv_timeout(wait) {
+            Ok(read) => {
+                let overflow = overflowed(&read);
+                stdout = Some(read);
+                if overflow {
+                    // Closing the pipe alone cannot stop a curl waiting for
+                    // more network data rather than writing to stdout.
+                    eval::kill_tree(&mut child);
+                    break child.wait();
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                stdout = Some(Err(std::io::Error::other("stdout reader disconnected")));
+            }
+        }
     };
     let status = match status {
         Ok(status) => status,
@@ -1466,21 +1497,28 @@ fn run_curl(
     };
     // Same post-exit bound as the command transport — a pipe still held
     // open past the child's exit is cut, never awaited forever.
-    let (stdout, reader_done) = match rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(read) => (Some(read), true),
-        Err(_) => {
-            eval::kill_tree(&mut child);
-            diagnostics
-                .push("reaction curl left stdout open after exit; drain abandoned".to_owned());
-            let drained = rx.recv_timeout(Duration::from_secs(1)).ok();
-            let done = drained.is_some();
-            (drained, done)
-        }
-    };
+    let (stdout, reader_done) =
+        match stdout.map_or_else(|| rx.recv_timeout(Duration::from_secs(5)), Ok) {
+            Ok(read) => (Some(read), true),
+            Err(_) => {
+                eval::kill_tree(&mut child);
+                diagnostics
+                    .push("reaction curl left stdout open after exit; drain abandoned".to_owned());
+                let drained = rx.recv_timeout(Duration::from_secs(1)).ok();
+                let done = drained.is_some();
+                (drained, done)
+            }
+        };
     if reader_done {
         reader.join();
     } else {
         let _ = reader.join_bounded(Duration::from_secs(1));
+    }
+    if stdout.as_ref().is_some_and(overflowed) {
+        diagnostics.push(format!(
+            "reaction curl response exceeded the {CURL_STDOUT_LIMIT}-byte stdout limit"
+        ));
+        return Err(Dispatch::Uncertain);
     }
     // The request body must have fully crossed the pipe: a failed or
     // unfinished stdin write means the request that landed — if any —
@@ -1501,12 +1539,6 @@ fn run_curl(
         },
         None => true,
     };
-    if matches!(&stdout, Some(Ok(bytes)) if bytes.len() > CURL_STDOUT_LIMIT) {
-        diagnostics.push(format!(
-            "reaction curl response exceeded the {CURL_STDOUT_LIMIT}-byte stdout limit"
-        ));
-        return Err(Dispatch::Uncertain);
-    }
     if !status.success() {
         let code = status.code().unwrap_or(-1);
         diagnostics.push(format!("reaction curl exited {code}"));
@@ -1521,7 +1553,13 @@ fn run_curl(
         return Err(Dispatch::Uncertain);
     }
     let text = match stdout {
-        Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Some(Ok(bytes)) => match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                diagnostics.push("reaction curl response is not valid UTF-8".to_owned());
+                return Err(Dispatch::Uncertain);
+            }
+        },
         Some(Err(e)) => {
             diagnostics.push(format!("reaction curl stdout read failed: {e}"));
             return Err(Dispatch::Uncertain);
@@ -3444,6 +3482,40 @@ mod tests {
             Err(Dispatch::Uncertain)
         ));
         assert!(diagnostics.iter().any(|line| line.contains("stdout limit")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_curl_response_stops_child_without_waiting_for_eof() {
+        let mut diagnostics = Vec::new();
+        let mut response = Command::new("sh");
+        response.args([
+            "-c",
+            &format!("printf '%*s' {} ''; exec sleep 8", CURL_STDOUT_LIMIT + 1),
+        ]);
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            run_curl(&mut response, None, None, &mut diagnostics),
+            Err(Dispatch::Uncertain)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(diagnostics.iter().any(|line| line.contains("stdout limit")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_response_with_matching_envelope_but_invalid_utf8_is_uncertain() {
+        let mut diagnostics = Vec::new();
+        let mut response = Command::new("sh");
+        response.args([
+            "-c",
+            r#"printf '{"jsonrpc":"2.0","id":"claim-1","result":"\377"}\n200'"#,
+        ]);
+        assert!(matches!(
+            run_curl(&mut response, None, None, &mut diagnostics),
+            Err(Dispatch::Uncertain)
+        ));
+        assert_eq!(diagnostics, ["reaction curl response is not valid UTF-8"]);
     }
 
     #[test]
