@@ -224,7 +224,7 @@ pub fn validate(set: &str, bindings: &[Binding]) -> Vec<String> {
             }
             Reaction::Rpc { endpoint, .. } if !is_https(endpoint) => {
                 issues.push(format!(
-                    "binding {:?} rpc endpoint {endpoint:?} is not an https URL",
+                    "binding {:?} rpc endpoint is not an https URL",
                     binding.name
                 ));
             }
@@ -239,7 +239,7 @@ pub fn validate(set: &str, bindings: &[Binding]) -> Vec<String> {
             }
             Reaction::Http { url, .. } if !is_https(url) => {
                 issues.push(format!(
-                    "binding {:?} http url {url:?} is not an https URL",
+                    "binding {:?} http url is not an https URL",
                     binding.name
                 ));
             }
@@ -1386,6 +1386,10 @@ fn curl_args(
     Ok(args)
 }
 
+// This includes curl's four-byte `-w` status trailer. Bound the pipe even
+// when the server omits Content-Length and no deadline is configured.
+const CURL_STDOUT_LIMIT: usize = 1024 * 1024;
+
 /// One curl invocation; on exit 0 returns `(body, http_status)`. The
 /// request body (when any) crosses on the private stdin pipe. `budget`
 /// is the binding's declared host deadline — declared, the child and its
@@ -1395,14 +1399,12 @@ fn curl_args(
 /// TLS-setup errors mean nothing was sent, anything after the request
 /// could have left means the side effect is unknowable.
 fn run_curl(
-    args: &[String],
+    invocation: &mut Command,
     body: Option<String>,
     budget: Option<Duration>,
     diagnostics: &mut Vec<String>,
 ) -> Result<(String, u16), Dispatch> {
-    let mut invocation = Command::new("curl");
     invocation
-        .args(args)
         .stdin(if body.is_some() {
             Stdio::piped()
         } else {
@@ -1429,11 +1431,14 @@ fn run_curl(
         .take()
         .zip(body)
         .map(|(mut stdin, body)| eval::Helper::spawn(move || stdin.write_all(body.as_bytes())));
-    let mut out = child.stdout.take().expect("piped stdout");
+    let out = child.stdout.take().expect("piped stdout");
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = eval::Helper::spawn(move || {
         let mut buffer = Vec::new();
-        let read = out.read_to_end(&mut buffer).map(|_| buffer);
+        let read = out
+            .take(CURL_STDOUT_LIMIT as u64 + 1)
+            .read_to_end(&mut buffer)
+            .map(|_| buffer);
         let _ = tx.send(read);
         Ok(())
     });
@@ -1496,6 +1501,12 @@ fn run_curl(
         },
         None => true,
     };
+    if matches!(&stdout, Some(Ok(bytes)) if bytes.len() > CURL_STDOUT_LIMIT) {
+        diagnostics.push(format!(
+            "reaction curl response exceeded the {CURL_STDOUT_LIMIT}-byte stdout limit"
+        ));
+        return Err(Dispatch::Uncertain);
+    }
     if !status.success() {
         let code = status.code().unwrap_or(-1);
         diagnostics.push(format!("reaction curl exited {code}"));
@@ -1529,9 +1540,9 @@ fn run_curl(
 /// POST a JSON-RPC 2.0 call. `params` is omitted rather than `null` when
 /// the caller did not declare any. The request id is the claimed guard
 /// token's name — a stable identity a retried claim re-presents, so the
-/// endpoint can deduplicate an uncertain redelivery. Only a 2xx reply
-/// that echoes our id and carries `result` is a confirmed dispatch; an
-/// `error` reply means the call was processed and rejected.
+/// endpoint can deduplicate an uncertain redelivery. Only a 2xx JSON-RPC
+/// 2.0 reply that echoes our id and carries `result` is a confirmed
+/// dispatch; an `error` reply means the call was processed and rejected.
 fn rpc_reaction(
     endpoint: &str,
     method: &str,
@@ -1555,7 +1566,12 @@ fn rpc_reaction(
             return (json!({}), Dispatch::NotDispatched);
         }
     };
-    let (body, status) = match run_curl(&args, Some(envelope.to_string()), budget, diagnostics) {
+    let (body, status) = match run_curl(
+        Command::new("curl").args(args),
+        Some(envelope.to_string()),
+        budget,
+        diagnostics,
+    ) {
         Ok(received) => received,
         Err(dispatch) => return (json!({}), dispatch),
     };
@@ -1563,24 +1579,35 @@ fn rpc_reaction(
         diagnostics.push(format!("reaction rpc returned HTTP {status}"));
         return (json!({}), Dispatch::Uncertain);
     }
+    (
+        json!({}),
+        rpc_reply_dispatch(&body, idempotency, diagnostics),
+    )
+}
+
+fn rpc_reply_dispatch(body: &str, idempotency: &str, diagnostics: &mut Vec<String>) -> Dispatch {
     match serde_json::from_str::<Value>(body.trim()) {
-        Ok(reply) if reply.get("id") == Some(&Value::from(idempotency)) => {
+        Ok(reply) if reply.get("jsonrpc").and_then(Value::as_str) != Some("2.0") => {
+            diagnostics.push("reaction rpc reply is not JSON-RPC 2.0".to_owned());
+            Dispatch::Uncertain
+        }
+        Ok(reply) if reply.get("id").and_then(Value::as_str) == Some(idempotency) => {
             if let Some(error) = reply.get("error") {
                 // Reflected error content stays out of host logs — the
                 // numeric code is the only field a diagnostic may carry.
                 let code = error.get("code").and_then(Value::as_i64);
                 diagnostics.push(format!("reaction rpc was rejected (code {code:?})"));
-                (json!({}), Dispatch::Uncertain)
+                Dispatch::Uncertain
             } else if reply.get("result").is_some() {
-                (json!({}), Dispatch::Confirmed)
+                Dispatch::Confirmed
             } else {
                 diagnostics.push("reaction rpc reply carries neither result nor error".to_owned());
-                (json!({}), Dispatch::Uncertain)
+                Dispatch::Uncertain
             }
         }
         _ => {
             diagnostics.push("reaction rpc reply does not answer our request id".to_owned());
-            (json!({}), Dispatch::Uncertain)
+            Dispatch::Uncertain
         }
     }
 }
@@ -1602,7 +1629,12 @@ fn http_reaction(
             return (json!({}), Dispatch::NotDispatched);
         }
     };
-    match run_curl(&args, body.map(Value::to_string), budget, diagnostics) {
+    match run_curl(
+        Command::new("curl").args(args),
+        body.map(Value::to_string),
+        budget,
+        diagnostics,
+    ) {
         Err(dispatch) => (json!({}), dispatch),
         Ok((_, status)) if (200..300).contains(&status) => (json!({}), Dispatch::Confirmed),
         Ok((_, status)) => {
@@ -3360,22 +3392,83 @@ mod tests {
     }
 
     #[test]
-    fn declaration_validation_flags_a_non_https_destination() {
-        let issues = validate(
-            "ops",
-            &[binding(
-                "call",
-                HookEvent::Stop,
+    fn declaration_validation_does_not_echo_rejected_destinations() {
+        for scheme in ["http", "https"] {
+            let destination =
+                format!("{scheme}://example-user:example-password@example.test/hook?key=example-query-secret");
+            let reactions = [
                 Reaction::Http {
-                    url: "http://insecure/hook".to_owned(),
+                    url: destination.clone(),
                     method: None,
                     body: None,
                 },
-            )],
-        );
-        assert!(
-            issues.iter().any(|i| i.contains("not an https URL")),
-            "{issues:?}"
+                Reaction::Rpc {
+                    endpoint: destination.clone(),
+                    method: "notify".to_owned(),
+                    params: None,
+                },
+            ];
+            let reason = if scheme == "http" {
+                "not an https URL"
+            } else {
+                "userinfo"
+            };
+            for reaction in reactions {
+                let issues = validate("ops", &[binding("call", HookEvent::Stop, reaction)]);
+                assert_eq!(issues.len(), 1);
+                assert!(issues[0].contains("binding \"call\""));
+                assert!(issues[0].contains(reason));
+                for forbidden in [
+                    &destination,
+                    "example-user",
+                    "example-password",
+                    "example-query-secret",
+                ] {
+                    assert!(!issues[0].contains(forbidden));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_curl_response_leaves_delivery_uncertain() {
+        let mut diagnostics = Vec::new();
+        let mut response = Command::new("sh");
+        response.args([
+            "-c",
+            &format!("printf '%*s\\n200' {} ''", CURL_STDOUT_LIMIT),
+        ]);
+        assert!(matches!(
+            run_curl(&mut response, None, None, &mut diagnostics),
+            Err(Dispatch::Uncertain)
+        ));
+        assert!(diagnostics.iter().any(|line| line.contains("stdout limit")));
+    }
+
+    #[test]
+    fn rpc_reply_requires_jsonrpc_2_0_even_with_matching_id_and_result() {
+        let mut diagnostics = Vec::new();
+        for reply in [
+            r#"{"id":"claim-1","result":null}"#,
+            r#"{"jsonrpc":"1.0","id":"claim-1","result":null}"#,
+        ] {
+            assert_eq!(
+                rpc_reply_dispatch(reply, "claim-1", &mut diagnostics),
+                Dispatch::Uncertain
+            );
+        }
+        assert_eq!(diagnostics.len(), 2);
+        assert!(diagnostics
+            .iter()
+            .all(|line| line.contains("not JSON-RPC 2.0")));
+        assert_eq!(
+            rpc_reply_dispatch(
+                r#"{"jsonrpc":"2.0","id":"claim-1","result":null}"#,
+                "claim-1",
+                &mut diagnostics,
+            ),
+            Dispatch::Confirmed
         );
     }
 
