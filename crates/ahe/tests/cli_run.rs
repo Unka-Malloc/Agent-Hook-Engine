@@ -440,6 +440,7 @@ fn read_only_events_do_not_rewrite_session_state() {
 fn a_value_option_without_its_argument_is_an_invocation_error() {
     // A trailing --scopes must not degrade to "flag absent" and run the
     // guard without the rules it was asked to enforce.
+    // Argument rejection can close stdin before a payload could be written.
     let dir = std::env::temp_dir().join(format!("ahe-it-missarg-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let program = dir.join("program.json");
@@ -458,7 +459,7 @@ fn a_value_option_without_its_argument_is_an_invocation_error() {
                 dir.join("state").to_str().unwrap(),
                 flag,
             ],
-            r#"{"session_id":"s1"}"#,
+            "",
         );
         assert_eq!(code, 2, "{flag} silently accepted");
         assert!(stderr.contains("requires a value"), "{flag}: {stderr}");
@@ -479,7 +480,7 @@ fn a_value_option_without_its_argument_is_an_invocation_error() {
             "--session",
             "--fail-closed",
         ],
-        r#"{"session_id":"s1"}"#,
+        "",
     );
     assert_eq!(code, 2, "--session followed by a flag");
     assert!(stderr.contains("requires a value"), "stderr: {stderr}");
