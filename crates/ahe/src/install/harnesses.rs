@@ -23,6 +23,8 @@ pub const ANTIGRAVITY: Harness = Harness {
             (HookEvent::SessionStart, "SessionStart"),
             (HookEvent::PreToolUse, "PreToolUse"),
             (HookEvent::PostToolUse, "PostToolUse"),
+            (HookEvent::UserPromptSubmit, "PreInvocation"),
+            (HookEvent::PostAgentResponse, "PostInvocation"),
             (HookEvent::Stop, "Stop"),
         ],
     },
@@ -41,11 +43,16 @@ pub const CLAUDE: Harness = Harness {
             HookEvent::UserPromptSubmit,
             HookEvent::PreToolUse,
             HookEvent::PostToolUse,
+            HookEvent::PostToolUseFailure,
+            HookEvent::PermissionRequest,
             HookEvent::Stop,
+            HookEvent::StopFailure,
             HookEvent::SubagentStart,
             HookEvent::SubagentStop,
-            HookEvent::PermissionRequest,
             HookEvent::Notification,
+            // Claude spells it PreCompact; claude_name carries that rename.
+            HookEvent::PreCompaction,
+            HookEvent::TeammateIdle,
         ],
     },
     config_path: "{home}/.claude/settings.json hooks",
@@ -89,23 +96,53 @@ pub const COMMAND_CODE: Harness = Harness {
     native_note: "Claude-shape settings.json hooks",
 };
 
+// `~/.copilot/hooks/*.json` — one versioned flat bundle per file with
+// `{type:"command",bash,timeoutSec}` entries (GitHub Copilot hooks reference,
+// reviewed 2026-11-18). `agentStop` is the per-turn stop event; Copilot's
+// compaction point is `preCompact` — there is no post-compaction event.
 pub const COPILOT: Harness = Harness {
-    surface: HookSurface::None,
-    config_path:
-        "{home}/.copilot/hooks/*.json — {version:1,hooks:{Event:[{type,bash,timeoutSec}]}}, unadapted",
-    native_status: NativeStatus::Unadapted,
-    native_note:
-        "~/.copilot/hooks/*.json {version,hooks:{Event:[{type:command,bash,timeoutSec}]}} — bash-field shape not carded",
+    surface: HookSurface::FlatBundle {
+        dir: ".copilot/hooks",
+        map: &[
+            (HookEvent::SessionStart, "sessionStart"),
+            (HookEvent::SessionEnd, "sessionEnd"),
+            (HookEvent::UserPromptSubmit, "userPromptSubmitted"),
+            (HookEvent::PreToolUse, "preToolUse"),
+            (HookEvent::PostToolUse, "postToolUse"),
+            (HookEvent::Stop, "agentStop"),
+            (HookEvent::SubagentStart, "subagentStart"),
+            (HookEvent::SubagentStop, "subagentStop"),
+            (HookEvent::PermissionRequest, "permissionRequest"),
+            (HookEvent::Notification, "notification"),
+            (HookEvent::PreCompaction, "preCompact"),
+        ],
+    },
+    config_path: "{home}/.copilot/hooks/*.json",
+    native_status: NativeStatus::Native,
+    native_note: "flat bundles {version:1,hooks:{Event:[{type:command,bash,timeoutSec}]}}",
 };
 
+// Cursor's flat store covers the reviewed camelCase event family —
+// session start, prompt gate, the tool pair, the failure variants, the
+// shell/MCP pre-gates, post-response and turn end.
 pub const CURSOR: Harness = Harness {
     surface: HookSurface::Flat {
         file: ".cursor/hooks.json",
-        map: &[(HookEvent::UserPromptSubmit, "beforeSubmitPrompt")],
+        map: &[
+            (HookEvent::SessionStart, "sessionStart"),
+            (HookEvent::UserPromptSubmit, "beforeSubmitPrompt"),
+            (HookEvent::PreToolUse, "preToolUse"),
+            (HookEvent::PostToolUse, "postToolUse"),
+            (HookEvent::PostToolUseFailure, "postToolUseFailure"),
+            (HookEvent::PreShellExec, "beforeShellExecution"),
+            (HookEvent::PreMcpExec, "beforeMCPExecution"),
+            (HookEvent::PostAgentResponse, "afterAgentResponse"),
+            (HookEvent::Stop, "stop"),
+        ],
     },
     config_path: "{home}/.cursor/hooks.json",
     native_status: NativeStatus::Native,
-    native_note: "flat hooks.json beforeSubmitPrompt",
+    native_note: "flat hooks.json camelCase event family",
 };
 
 // `~/.config/devin/config.json` `hooks` — the Claude-dialect store.
@@ -181,6 +218,7 @@ pub const KILO_CODE: Harness = Harness {
             (HookEvent::SessionStart, "session.created"),
             (HookEvent::PreToolUse, "tool.execute.before"),
             (HookEvent::PostToolUse, "tool.execute.after"),
+            (HookEvent::Idle, "session.idle"),
         ],
     },
     config_path: "{home}/.config/kilo/plugin/a4aa.js (native plugin dir)",
@@ -217,6 +255,7 @@ pub const OPENCODE: Harness = Harness {
             (HookEvent::SessionStart, "session.created"),
             (HookEvent::PreToolUse, "tool.execute.before"),
             (HookEvent::PostToolUse, "tool.execute.after"),
+            (HookEvent::Idle, "session.idle"),
         ],
     },
     config_path: "{home}/.config/opencode/plugins/a4aa.js",
@@ -241,3 +280,53 @@ pub const GENERIC: Harness = Harness {
     native_status: NativeStatus::NotOffered,
     native_note: "generic baseline declares no hook store",
 };
+
+/// Every catalogued harness name, sorted — the target vocabulary a
+/// [`super::bundle::Bundle`] manifest may name.
+pub const NAMES: &[&str] = &[
+    "antigravity",
+    "claude",
+    "codex",
+    "commandcode",
+    "copilot",
+    "cursor",
+    "devin",
+    "dsh",
+    "factory",
+    "generic",
+    "grok",
+    "hermes",
+    "kilocode",
+    "kimi",
+    "kiro",
+    "openclaw",
+    "opencode",
+    "pi",
+];
+
+/// Resolve a catalog name to its harness descriptor. Names not in
+/// [`NAMES`] are not harnesses — bundle validation reports them rather
+/// than guessing.
+pub fn named(name: &str) -> Option<Harness> {
+    Some(match name {
+        "antigravity" => ANTIGRAVITY,
+        "claude" => CLAUDE,
+        "codex" => CODEX,
+        "commandcode" => COMMAND_CODE,
+        "copilot" => COPILOT,
+        "cursor" => CURSOR,
+        "devin" => DEVIN,
+        "dsh" => DSH,
+        "factory" => FACTORY,
+        "generic" => GENERIC,
+        "grok" => GROK,
+        "hermes" => HERMES,
+        "kilocode" => KILO_CODE,
+        "kimi" => KIMI_CODE,
+        "kiro" => KIRO,
+        "openclaw" => OPEN_CLAW,
+        "opencode" => OPENCODE,
+        "pi" => PI,
+        _ => return None,
+    })
+}

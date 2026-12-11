@@ -8,40 +8,6 @@ use crate::eval::{Decision, Response};
 use crate::{ActionKind, HookEvent, Support};
 use serde_json::{Map, Value};
 
-/// The wire name for `ev` on this harness — `caps.event_names` overrides
-/// win over the family's default Pascal spelling.
-fn wire_name(caps: &caps::HarnessCaps, ev: HookEvent) -> &'static str {
-    if let Some((_, name)) = caps.event_names.iter().find(|(e, _)| *e == ev) {
-        return name;
-    }
-    pascal(ev)
-}
-
-fn pascal(ev: HookEvent) -> &'static str {
-    use HookEvent as E;
-    match ev {
-        E::SessionStart => "SessionStart",
-        E::SessionEnd => "SessionEnd",
-        E::UserPromptSubmit => "UserPromptSubmit",
-        E::PreToolUse => "PreToolUse",
-        E::PostToolUse => "PostToolUse",
-        E::PostToolUseFailure => "PostToolUseFailure",
-        E::PermissionRequest => "PermissionRequest",
-        E::Stop => "Stop",
-        E::StopFailure => "StopFailure",
-        E::SubagentStart => "SubagentStart",
-        E::SubagentStop => "SubagentStop",
-        E::PreCompaction => "PreCompact",
-        E::PostCompaction => "PostCompact",
-        E::Notification => "Notification",
-        E::Idle => "Idle",
-        E::TeammateIdle => "TeammateIdle",
-        E::PreShellExec => "PreShellExec",
-        E::PreMcpExec => "PreMcpExec",
-        E::PostAgentResponse => "PostAgentResponse",
-    }
-}
-
 /// Which action kinds did this response actually exercise?
 fn used_kinds(r: &Response) -> Vec<ActionKind> {
     let mut kinds = Vec::new();
@@ -50,6 +16,15 @@ fn used_kinds(r: &Response) -> Vec<ActionKind> {
     }
     if r.decision == Decision::Approve {
         kinds.push(ActionKind::Approve);
+    }
+    // The delivered decision gates the wire slot for its family; outranked
+    // defer/forward payloads are recorded data on the response and verdict,
+    // not a wire claim.
+    if r.decision == Decision::Defer {
+        kinds.push(ActionKind::Defer);
+    }
+    if r.decision == Decision::Forward {
+        kinds.push(ActionKind::Forward);
     }
     if !r.contexts.is_empty() {
         kinds.push(ActionKind::InjectContext);
@@ -70,23 +45,106 @@ fn used_kinds(r: &Response) -> Vec<ActionKind> {
     kinds
 }
 
+/// Where a `rewrite` patch lands in the tool call the host will actually
+/// run, for the surfaces whose contract establishes one: the payload field
+/// the emitted patch shallow-merges into. Every supported rewrite channel
+/// today (`updatedInput`, `overwrite`) is documented as a merge into the
+/// call's `tool_input`; this function is the single place that contract is
+/// recorded, so a caller re-checking the effective input reads the host
+/// contract instead of guessing a field. `None` means no established
+/// rewrite channel for this surface and event — `emit` would refuse the
+/// patch anyway, and a caller must not pretend an effective input exists.
+pub fn rewrite_target(harness: &str, ev: HookEvent) -> Option<&'static str> {
+    let caps = caps::capabilities(harness)?;
+    // Only a Supported channel has contract-defined semantics; Partial
+    // folds the patch to context and Unknown/Unsupported refuse to emit.
+    match caps
+        .actions
+        .iter()
+        .find(|(kind, _)| kind == &ActionKind::RewriteInput)
+        .map(|(_, s)| *s)
+    {
+        Some(Support::Supported) => {}
+        _ => return None,
+    }
+    match caps.family {
+        // antigravity wires `overwrite` on PreToolUse only — a documented
+        // shallow merge into the call's input.
+        "antigravity" => (ev == HookEvent::PreToolUse).then_some("tool_input"),
+        // The generic dialect emits `hookSpecificOutput.updatedInput`,
+        // the host's documented tool-input merge on tool-shaped events.
+        _ => matches!(ev, HookEvent::PreToolUse | HookEvent::PermissionRequest)
+            .then_some("tool_input"),
+    }
+}
+
 /// `↓_a(rsp)` — Err on unsupported *or* unknown kinds (Theorem 4: nothing
 /// reaches the wire that the matrix can't stand behind). `Partial` kinds get
 /// their recorded indirection applied.
 pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<String>> {
     let caps =
         caps::capabilities(harness).ok_or_else(|| vec![format!("unknown harness {harness}")])?;
-    let mut refused = Vec::new();
-    for k in used_kinds(rsp) {
-        match caps
-            .actions
+    let action_support = |k: ActionKind| {
+        caps.actions
             .iter()
             .find(|(kind, _)| kind == &k)
             .map(|(_, s)| *s)
+            .unwrap_or(Support::Unknown)
+    };
+    // Context reaches the wire where the event's contract documents a
+    // channel — or, on antigravity's PreToolUse and Stop, folded into
+    // the decision's `reason`, a slot that exists only alongside a
+    // ruling (Stop's Block maps to the host's continue decision; its
+    // Approve/"stop" form carries no reason slot).
+    let context_reachable = caps.context_support(ev) == Support::Supported
+        || (caps.family == "antigravity"
+            && ((ev == HookEvent::PreToolUse && rsp.decision != Decision::None)
+                || (ev == HookEvent::Stop && rsp.decision == Decision::Block)));
+    let mut refused = Vec::new();
+    for k in used_kinds(rsp) {
+        // A delivered allow/deny rides the event's own decision object
+        // where one is documented (PermissionRequest's
+        // `hookSpecificOutput.decision.behavior` on claude and codex) —
+        // the harness-wide action table cannot express that channel:
+        // codex marks Approve unprobed there although the event's schema
+        // spells it, and kimi's PermissionRequest is observation-only so
+        // a verdict emitted for it would claim a ruling the host never
+        // applies. An explicit verdict_events verdict overrides the
+        // action table; an absent entry falls back to the generic
+        // `decision` slot the action table describes.
+        let base = action_support(k);
+        let support = if k == ActionKind::InjectContext {
+            // Context is an event-specific contract on this dialect — a
+            // harness that records no channel for the event (SessionEnd
+            // discards every output field) must refuse the text rather
+            // than emit a field the host never reads. Antigravity's
+            // PreToolUse folds context into the decision's `reason` —
+            // a channel that exists only alongside a decision, so a
+            // context-only response on it refuses too.
+            if context_reachable {
+                Support::Supported
+            } else {
+                caps.context_support(ev)
+            }
+        } else if matches!(k, ActionKind::Block | ActionKind::Approve) {
+            match caps.verdict_support(ev) {
+                Support::Unknown => base,
+                specific => specific,
+            }
+        } else if base == Support::Partial
+            && matches!(k, ActionKind::Followup | ActionKind::SystemMessage)
+            && !context_reachable
         {
-            Some(Support::Supported) | Some(Support::Partial) => {}
-            Some(Support::Unsupported) => refused.push(format!("{k:?} unsupported on {harness}")),
-            Some(Support::Unknown) | None => {
+            // A Partial kind lowers onto the context channel — when this
+            // event carries none, the fold would drop the intent silently.
+            Support::Unsupported
+        } else {
+            base
+        };
+        match support {
+            Support::Supported | Support::Partial => {}
+            Support::Unsupported => refused.push(format!("{k:?} unsupported on {harness}")),
+            Support::Unknown => {
                 refused.push(format!("{k:?} unprobed on {harness} — refusing to emit"))
             }
         }
@@ -106,6 +164,11 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
     };
     let followup_as_context = partial(ActionKind::Followup);
     let system_as_context = partial(ActionKind::SystemMessage);
+    // A forward reaches the wire only through the native review channel —
+    // on the generic dialect that is the permissionDecision slot, which
+    // exists only on events with a pending action the host can hold for
+    // review. Set by the decision arm below; `None` when emission refused.
+    let mut forward_review: Option<String> = None;
     let mut contexts = rsp.contexts.clone();
     if followup_as_context {
         contexts.extend(rsp.followups.iter().map(|f| format!("[followup] {f}")));
@@ -117,9 +180,15 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
     Ok(match caps.family {
         "cursor" => {
             let mut o = Map::new();
+            // Any non-final or refusing verdict halts the loop — not just
+            // Block. Defer/Forward reach here only if a future probe marks
+            // them Partial; the gate refuses them while Unknown.
             o.insert(
                 "continue".into(),
-                Value::from(rsp.decision != Decision::Block),
+                Value::from(!matches!(
+                    rsp.decision,
+                    Decision::Block | Decision::Defer | Decision::Forward
+                )),
             );
             if !contexts.is_empty() {
                 o.insert("additional_context".into(), contexts.join("\n\n").into());
@@ -147,6 +216,11 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                         o.insert("decision".into(), "allow".into());
                     }
                     Decision::None => {}
+                    Decision::Defer | Decision::Forward => {
+                        return Err(vec![
+                            "antigravity PreToolUse carries no suspend/escalate decision".into(),
+                        ]);
+                    }
                 }
                 // Followups ride `contexts` (Partial → folded above); system
                 // is unprobed and refused upstream. Reasons + folded intents.
@@ -187,6 +261,11 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                 }
                 let mut o = Map::new();
                 match rsp.decision {
+                    Decision::Defer | Decision::Forward => {
+                        return Err(vec![
+                            "antigravity Stop carries no suspend/escalate decision".into(),
+                        ]);
+                    }
                     Decision::Block => {
                         o.insert("decision".into(), "continue".into());
                         let mut reason = rsp.reasons.clone();
@@ -211,13 +290,19 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                 }
                 Value::Object(o)
             }
-            // PreInvocation and PostInvocation share the injectSteps shape —
-            // the only context channel on those events. Decisions and
-            // overwrite have no channel; unwired events refuse outright.
-            HookEvent::UserPromptSubmit | HookEvent::PostAgentResponse => {
-                if rsp.decision == Decision::Approve
-                    || !rsp.patch.is_empty()
-                    || (ev == HookEvent::UserPromptSubmit && rsp.decision == Decision::Block)
+            // PreInvocation, PostInvocation and SessionStart share the
+            // injectSteps shape — the only context channel on those
+            // events. Decisions and overwrite have no channel; unwired
+            // events refuse outright.
+            HookEvent::SessionStart
+            | HookEvent::UserPromptSubmit
+            | HookEvent::PostAgentResponse => {
+                if matches!(
+                    rsp.decision,
+                    Decision::Approve | Decision::Defer | Decision::Forward
+                ) || !rsp.patch.is_empty()
+                    || (matches!(ev, HookEvent::UserPromptSubmit | HookEvent::SessionStart)
+                        && rsp.decision == Decision::Block)
                 {
                     return Err(vec![format!(
                         "antigravity {ev:?} carries no channel for that intent"
@@ -243,17 +328,108 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
                 return Err(vec![format!("antigravity does not wire {ev:?}")]);
             }
         },
+        "copilot" => {
+            // The flat bundle's response contract reads `additionalContext`
+            // at the top level — nesting it under `hookSpecificOutput`
+            // would produce a field the host never reads. The gate
+            // already confined this to the documented context events.
+            let mut o = Map::new();
+            if !contexts.is_empty() {
+                o.insert("additionalContext".into(), contexts.join("\n\n").into());
+            }
+            if rsp.decision != Decision::None
+                || !rsp.reasons.is_empty()
+                || !rsp.patch.is_empty()
+                || !rsp.followups.is_empty()
+                || !rsp.system.is_empty()
+            {
+                return Err(vec![format!(
+                    "copilot {ev:?} carries no channel for that intent"
+                )]);
+            }
+            Value::Object(o)
+        }
         _ => {
             let mut o = Map::new();
+            // PermissionRequest reads its own channel —
+            // `hookSpecificOutput.decision.behavior` {allow, deny} — only
+            // where the matrix records that channel: the event ignores
+            // both the top-level `decision` member and the
+            // `permissionDecision` slot other permission-shaped events
+            // consult. A host without the channel lowers the verdict
+            // onto its generic `decision` slot like any other event, and
+            // a ruling an observation-only event cannot spell was
+            // already refused by the gate above.
+            let verdict_channel = caps.verdict_support(ev) == Support::Supported;
+            let mut behavior: Option<&'static str> = None;
             match rsp.decision {
                 Decision::Block => {
-                    o.insert("decision".into(), "block".into());
+                    if ev == HookEvent::PermissionRequest && verdict_channel {
+                        behavior = Some("deny");
+                    } else {
+                        o.insert("decision".into(), "block".into());
+                    }
                     if !rsp.reasons.is_empty() {
                         o.insert("reason".into(), rsp.reasons.join("\n").into());
                     }
                 }
                 Decision::Approve => {
-                    o.insert("decision".into(), "approve".into());
+                    if ev == HookEvent::PermissionRequest && verdict_channel {
+                        behavior = Some("allow");
+                    } else {
+                        o.insert("decision".into(), "approve".into());
+                    }
+                }
+                Decision::Defer => {
+                    if ev == HookEvent::PermissionRequest {
+                        return Err(vec![format!(
+                            "{harness} PermissionRequest answers allow/deny only — refusing to emit defer"
+                        )]);
+                    }
+                    o.insert("decision".into(), "defer".into());
+                    if !rsp.reasons.is_empty() {
+                        o.insert("reason".into(), rsp.reasons.join("\n").into());
+                    }
+                }
+                // Escalation lowers onto the native review channel: the
+                // dialect's `permissionDecision: "ask"` inside
+                // hookSpecificOutput — the documented field the host's
+                // permission machinery actually consults. That channel
+                // exists only on events with a pending action; anywhere
+                // else a forward would be recorded as delivered while the
+                // host simply proceeds, so emission refuses instead. The
+                // validator identity and context ride the reason and the
+                // structured hso slots so the caller can tell "ask the
+                // user" apart from "hand off to an external validator" and
+                // take over the escalation itself.
+                Decision::Forward => {
+                    // PermissionRequest has no external-review channel —
+                    // the pending question itself is the host's ask, and
+                    // abstaining collapses to asking the user, not the
+                    // declared validator.
+                    if !matches!(
+                        ev,
+                        HookEvent::PreToolUse | HookEvent::PreShellExec | HookEvent::PreMcpExec
+                    ) {
+                        return Err(vec![format!(
+                            "forward has no native review channel on {harness} {ev:?} — refusing to emit"
+                        )]);
+                    }
+                    let mut reason = rsp.reasons.clone();
+                    reason.extend(
+                        rsp.forwards
+                            .iter()
+                            .map(|f| format!("[forward] {}", f.validator)),
+                    );
+                    // The dialect's review verdict the host permission
+                    // machinery consults, plus the structured hso slots
+                    // a caller reading the contract back can take over.
+                    o.insert("decision".into(), "ask".into());
+                    let joined = reason.join("\n");
+                    if !joined.is_empty() {
+                        o.insert("reason".into(), joined.clone().into());
+                    }
+                    forward_review = Some(joined);
                 }
                 Decision::None => {}
             }
@@ -266,12 +442,59 @@ pub fn emit(harness: &str, ev: HookEvent, rsp: &Response) -> Result<Value, Vec<S
             // hookSpecificOutput always carries the event name, even on a
             // pass-through — hosts expect it populated unconditionally.
             let mut hso = Map::new();
-            hso.insert("hookEventName".into(), wire_name(&caps, ev).into());
+            hso.insert("hookEventName".into(), caps.event_name(ev).into());
+            if let Some(behavior) = behavior {
+                // PermissionRequest's native verdict object — `behavior`
+                // the host acts on, `message` the documented reason slot.
+                let mut decision = Map::new();
+                decision.insert("behavior".into(), behavior.into());
+                if !rsp.reasons.is_empty() {
+                    decision.insert("message".into(), rsp.reasons.join("\n").into());
+                }
+                hso.insert("decision".into(), Value::Object(decision));
+            }
+            if let Some(reason) = &forward_review {
+                // The native review verdict plus every validator the
+                // response escalated to — structured, so a caller that
+                // takes over the handoff keeps the validators and their
+                // contexts, not just the rendered reason text.
+                hso.insert("permissionDecision".into(), "ask".into());
+                if !reason.is_empty() {
+                    hso.insert("permissionDecisionReason".into(), reason.clone().into());
+                }
+                hso.insert(
+                    "forwards".into(),
+                    Value::Array(
+                        rsp.forwards
+                            .iter()
+                            .map(|f| {
+                                let mut t = Map::new();
+                                t.insert("validator".into(), f.validator.clone().into());
+                                if let Some(context) = &f.context {
+                                    t.insert("context".into(), context.clone());
+                                }
+                                Value::Object(t)
+                            })
+                            .collect(),
+                    ),
+                );
+            }
             if !contexts.is_empty() {
                 hso.insert("additionalContext".into(), contexts.join("\n\n").into());
             }
             if !rsp.patch.is_empty() {
                 hso.insert("updatedInput".into(), Value::Object(rsp.patch.clone()));
+            }
+            if !rsp.defers.is_empty() {
+                let resume = if rsp.defers.len() == 1 {
+                    rsp.defers[0].clone()
+                } else {
+                    Value::Array(rsp.defers.clone())
+                };
+                hso.insert("resume".into(), resume);
+            }
+            if let Some(first) = rsp.forwards.first() {
+                hso.insert("validator".into(), first.validator.clone().into());
             }
             o.insert("hookSpecificOutput".into(), Value::Object(hso));
             Value::Object(o)
@@ -339,7 +562,7 @@ mod tests {
         // SystemMessage is Partial on cursor — carried on the context
         // channel instead of being dropped (Theorem 4's recorded lowering).
         let r = rsp(|r| r.system.push("heads up".into()));
-        let out = emit("cursor", HookEvent::Stop, &r).unwrap();
+        let out = emit("cursor", HookEvent::SessionStart, &r).unwrap();
         assert_eq!(out["additional_context"], "[system] heads up");
     }
 
@@ -486,6 +709,157 @@ mod tests {
     }
 
     #[test]
+    fn forward_lowers_onto_claude_ask_with_the_validator_named() {
+        // Claude's documented escalation verdict is `ask` — the validator
+        // identity rides the reason channel and the structured hso slot so
+        // a child contract reading it back keeps the target.
+        let r = rsp(|r| {
+            r.decision = Decision::Forward;
+            r.reasons.push("needs review".into());
+            r.forwards.push(crate::eval::ForwardTarget {
+                validator: "policy-svc".into(),
+                context: None,
+            });
+        });
+        // PreToolUse is the permissionDecision surface — PermissionRequest
+        // reads `hso.decision.behavior` and has no review channel, so a
+        // forward there refuses (covered by the refusal test below).
+        let out = emit("claude", HookEvent::PreToolUse, &r).unwrap();
+        assert_eq!(out["decision"], "ask");
+        let reason = out["reason"].as_str().unwrap();
+        assert!(reason.contains("needs review"));
+        assert!(reason.contains("[forward] policy-svc"));
+        assert_eq!(out["hookSpecificOutput"]["validator"], "policy-svc");
+    }
+
+    #[test]
+    fn defer_and_forward_refuse_where_the_matrix_cannot_vouch() {
+        // Unprobed (cursor/devin) and closed-domain (antigravity/dsh)
+        // harnesses must refuse — never emit a made-up verdict spelling.
+        for r in [
+            rsp(|r| {
+                r.decision = Decision::Defer;
+                r.defers.push(json!({"t": 1}));
+            }),
+            rsp(|r| {
+                r.decision = Decision::Forward;
+                r.forwards.push(crate::eval::ForwardTarget {
+                    validator: "v".into(),
+                    context: None,
+                });
+            }),
+        ] {
+            for (harness, ev) in [
+                ("devin", HookEvent::PreToolUse),
+                ("cursor", HookEvent::PreToolUse),
+                ("antigravity", HookEvent::PreToolUse),
+                // The native verdict channel is allow/deny only — no
+                // defer, no external review handoff.
+                ("claude", HookEvent::PermissionRequest),
+                ("dsh", HookEvent::PreToolUse),
+            ] {
+                assert!(
+                    emit(harness, ev, &r).is_err(),
+                    "{harness} must refuse {:?}",
+                    r.decision
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn context_rides_only_events_with_a_context_channel() {
+        // `hookSpecificOutput.additionalContext` is an event-specific
+        // contract: SessionStart documents it, SessionEnd discards every
+        // output field — the same text must deliver on one and refuse on
+        // the other rather than claim a channel that does not exist.
+        let r = rsp(|r| r.contexts.push("remember this".into()));
+        let out = emit("claude", HookEvent::SessionStart, &r).unwrap();
+        assert_eq!(
+            out["hookSpecificOutput"]["additionalContext"],
+            "remember this"
+        );
+        let err = emit("claude", HookEvent::SessionEnd, &r).unwrap_err();
+        assert!(err[0].contains("unsupported"));
+        // Copilot documents the channel on sessionStart/subagentStart —
+        // at the top level of the response, not nested under
+        // `hookSpecificOutput`.
+        let out = emit("copilot", HookEvent::SessionStart, &r).unwrap();
+        assert_eq!(out["additionalContext"], "remember this");
+        assert!(out.get("hookSpecificOutput").is_none());
+        let out = emit("copilot", HookEvent::SubagentStart, &r).unwrap();
+        assert_eq!(out["additionalContext"], "remember this");
+        emit("copilot", HookEvent::SessionEnd, &r).unwrap_err();
+    }
+
+    #[test]
+    fn permission_request_verdicts_follow_the_events_own_channel() {
+        // Codex's PermissionRequest schema documents
+        // `hookSpecificOutput.decision.behavior` {allow, deny} — the
+        // harness-wide Approve cell is unprobed only because that
+        // channel is per-event, and verdict_events carries it.
+        let allow = emit(
+            "codex",
+            HookEvent::PermissionRequest,
+            &rsp(|r| r.decision = Decision::Approve),
+        )
+        .unwrap();
+        assert_eq!(allow["hookSpecificOutput"]["decision"]["behavior"], "allow");
+        let deny = emit(
+            "codex",
+            HookEvent::PermissionRequest,
+            &rsp(|r| r.decision = Decision::Block),
+        )
+        .unwrap();
+        assert_eq!(deny["hookSpecificOutput"]["decision"]["behavior"], "deny");
+
+        // Kimi's PermissionRequest is observation-only — a verdict
+        // emitted for it would report a ruling the host never applies.
+        for r in [
+            rsp(|r| r.decision = Decision::Block),
+            rsp(|r| r.decision = Decision::Approve),
+        ] {
+            assert!(
+                emit("kimi", HookEvent::PermissionRequest, &r).is_err(),
+                "kimi must refuse {:?} on PermissionRequest",
+                r.decision
+            );
+        }
+        // Observation itself is unaffected — an abstention emits.
+        assert!(emit("kimi", HookEvent::PermissionRequest, &Response::default()).is_ok());
+
+        // A host without the channel lowers onto its generic decision
+        // slot — devin's documented `decision: block/approve` contract,
+        // not a copied claude spelling.
+        let out = emit(
+            "devin",
+            HookEvent::PermissionRequest,
+            &rsp(|r| r.decision = Decision::Block),
+        )
+        .unwrap();
+        assert_eq!(out["decision"], "block");
+        assert!(out["hookSpecificOutput"].get("decision").is_none());
+    }
+
+    #[test]
+    fn outranked_defer_payloads_do_not_gate_a_block() {
+        // A recorded defer loses the join to block; the delivered verdict is
+        // block — carriable on devin — so emission succeeds and the recorded
+        // resume payload rides hso for the caller that reads it.
+        let r = rsp(|r| {
+            r.decision = Decision::Block;
+            r.reasons.push("denied".into());
+            r.defers.push(json!({"resume": "later"}));
+        });
+        let out = emit("devin", HookEvent::PreToolUse, &r).unwrap();
+        assert_eq!(out["decision"], "block");
+        assert_eq!(
+            out["hookSpecificOutput"]["resume"],
+            json!({"resume": "later"})
+        );
+    }
+
+    #[test]
     fn antigravity_invocation_refuses_un_carriable_intents() {
         // injectSteps is the only channel: decisions (except PostInvocation's
         // terminationBehavior) and overwrite refuse; unwired events refuse.
@@ -508,7 +882,17 @@ mod tests {
                     r.patch.insert("CommandLine".into(), json!("ls"));
                 }),
             ),
-            (HookEvent::SessionStart, Response::default()),
+            // SessionStart carries injectSteps but nothing else — a
+            // prompt-only PreToolUse folds context into `reason`, which
+            // the contract only accepts alongside a decision.
+            (
+                HookEvent::PreToolUse,
+                rsp(|r| r.contexts.push("note".into())),
+            ),
+            (
+                HookEvent::SessionStart,
+                rsp(|r| r.decision = Decision::Block),
+            ),
         ] {
             assert!(emit("antigravity", ev, &r).is_err());
         }
